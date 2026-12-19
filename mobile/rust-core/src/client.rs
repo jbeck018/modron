@@ -27,8 +27,8 @@ use crate::view::{
     PendingApprovalView, PendingPlanView, SessionViewModel, TaskStatusRecord, ViewModelSnapshot,
 };
 use modron_protocol::{
-    ApprovalModeWire, ConfigPatch, ContextGaugeWire, Decision, Frame, Payload, PlanDecision,
-    WireDelta, WireToolActivity, DEFAULT_PORT, PROTOCOL_VERSION,
+    ApprovalModeWire, ConfigPatch, ContextGaugeWire, Decision, ErrorKind, Frame, Payload,
+    PlanDecision, WireDelta, WireToolActivity, DEFAULT_PORT, PROTOCOL_VERSION,
 };
 use modron_types::{Attachment, Effort, Phase, SandboxPolicy, SessionEvent, ToolActivity};
 use modron_view::TranscriptEntry;
@@ -379,7 +379,15 @@ struct CoreState {
     /// Where the next [`RemoteClient::refresh_task_statuses`] call starts in
     /// the task list (round robin, so every task is asked in turn).
     task_status_cursor: usize,
+    /// Approvals the client answered and removed from the queue, by the id
+    /// of the `Approve` frame that carried the answer. A server refusal of
+    /// that frame (an `Error` echoing the id) puts the request back, so the
+    /// strip returns instead of the run hanging on an unanswered request.
+    answered: Vec<(u64, crate::view::PendingApprovalView)>,
 }
+
+/// How many answered approvals the client remembers for a refusal.
+const ANSWERED_KEEP: usize = 16;
 
 /// Most `task_status` requests one [`RemoteClient::refresh_task_statuses`]
 /// call sends. A longer task list is covered over several calls.
@@ -713,17 +721,30 @@ impl RemoteClient {
         decision: Decision,
     ) -> Result<(), ClientError> {
         let request_id = request_id.into();
+        let frame_id = self.next_request_id();
         self.send_frame(Frame::request(
-            self.next_request_id(),
+            frame_id,
             Payload::Approve {
                 request_id: request_id.clone(),
                 decision,
             },
         ))?;
         // Answered: the view moves on to the next queued request now. The
-        // server's ApprovalResolved echo is then a no-op for this id.
+        // server's ApprovalResolved echo is then a no-op for this id. The
+        // request is kept aside so a refusal of this frame can restore it.
         let mut st = self.shared.state.lock().unwrap();
+        let taken = st
+            .vm
+            .pending_approvals
+            .iter()
+            .find(|p| p.request_id == request_id)
+            .cloned();
         crate::view::resolve_approval(&mut st.vm, &request_id);
+        if let Some(view) = taken {
+            st.answered.push((frame_id, view));
+            let excess = st.answered.len().saturating_sub(ANSWERED_KEEP);
+            st.answered.drain(..excess);
+        }
         Ok(())
     }
 
@@ -1631,7 +1652,11 @@ fn implies_run(payload: &Payload) -> bool {
 fn fold_frame(shared: &Shared, frame: Frame) {
     let mut st = shared.state.lock().unwrap();
     let CoreState {
-        vm, fold, adopted, ..
+        vm,
+        fold,
+        adopted,
+        answered,
+        ..
     } = &mut *st;
 
     // A task's status is keyed by its own session id, so it is recorded
@@ -1733,6 +1758,7 @@ fn fold_frame(shared: &Shared, frame: Frame) {
         }
         Payload::ApprovalResolved { request_id, .. } => {
             crate::view::resolve_approval(vm, &request_id);
+            answered.retain(|(_, view)| view.request_id != request_id);
         }
         // Steer echo: pending until its persisted Task event arrives.
         Payload::Steered { text } => vm.pending_steers.push(text),
@@ -1846,7 +1872,24 @@ fn fold_frame(shared: &Shared, frame: Frame) {
                 user_code,
             });
         }
-        Payload::Error { message, .. } => {
+        Payload::Error { message, kind, .. } => {
+            // The server refused an approval answer (not "already
+            // resolved"): the request is still open there, so it shows
+            // again. A NotFound means someone else answered first.
+            if let Some(at) = frame
+                .id
+                .and_then(|id| answered.iter().position(|(frame_id, _)| *frame_id == id))
+            {
+                let (_, view) = answered.remove(at);
+                if kind != Some(ErrorKind::NotFound)
+                    && !vm
+                        .pending_approvals
+                        .iter()
+                        .any(|p| p.request_id == view.request_id)
+                {
+                    vm.pending_approvals.push_front(view);
+                }
+            }
             vm.last_error = Some(message.clone());
         }
         Payload::Pong {} => {}

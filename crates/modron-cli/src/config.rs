@@ -66,10 +66,16 @@ pub struct Config {
     /// Autocompaction tuning (Phase-2a D2); CLI flags override these.
     #[serde(default)]
     pub compaction: Option<CompactionConfig>,
+    /// `[cache]`: prompt-cache lifetime (`ttl = "5m"` or `"1h"`).
+    #[serde(default)]
+    pub cache: Option<CacheConfig>,
     /// Tool behaviour (`[tools]`): output trimming for `bash` and the bash
     /// interceptor.
     #[serde(default)]
     pub tools: Option<ToolsConfig>,
+    /// `[review]` section: how the end-of-run review runs.
+    #[serde(default)]
+    pub review: Option<ReviewConfig>,
     /// The project's verify command (Phase-2a D3): when set, the `verify`
     /// tool is registered and the agent is told to run it after edits.
     #[serde(default)]
@@ -346,9 +352,19 @@ pub struct PairConfig {
     /// Keep the partner's session across hand-offs, so it remembers its own
     /// earlier work (default `true`).
     pub persistent: Option<bool>,
+    /// Partner instances of one `tasks` batch that run at once (default 4,
+    /// 1 to 8). A batch always runs on fresh sessions, side by side.
+    pub max_parallel: Option<usize>,
     /// While the partner works, replay an Anthropic lead's last request
     /// every 4 minutes so its prompt cache stays warm (default `true`).
     pub keep_warm: Option<bool>,
+    /// Delegation policy: `off` (default; the lead decides alone) or `auto`
+    /// (after a turn whose tool output shows at least `auto_min_units`
+    /// independent units, the lead gets one steer suggesting a parallel
+    /// `tasks` batch for the partner).
+    pub policy: Option<String>,
+    /// Independent units at which `policy = "auto"` steers (default 6).
+    pub auto_min_units: Option<usize>,
 }
 
 /// `[router]` section (Phase-3a R1).
@@ -380,6 +396,12 @@ pub struct CompactionConfig {
     pub bitmap_compaction: Option<bool>,
 }
 
+/// `[cache]` section: Anthropic prompt-cache TTL, `"5m"` (default) or `"1h"`.
+#[derive(Deserialize, Default, Debug, Clone, PartialEq, Eq)]
+pub struct CacheConfig {
+    pub ttl: Option<String>,
+}
+
 /// `[tools]` section.
 #[derive(Deserialize, Default, Debug, Clone, PartialEq, Eq)]
 pub struct ToolsConfig {
@@ -391,6 +413,27 @@ pub struct ToolsConfig {
     /// installers) before it reaches the model (default on). Set `false` to
     /// send command output as printed. `MODRON_COMPRESS_OUTPUT` overrides it.
     pub compress_output: Option<bool>,
+    /// Check a model-issued `bash` command before running it: a shell syntax
+    /// error, a first word that is not a builtin, a function defined in the
+    /// command or a program on PATH, a `cd` into a missing directory, or a
+    /// redirect into a missing directory is refused with a one-line reason.
+    /// Default `false`.
+    pub preflight: Option<bool>,
+}
+
+/// `[review]` section: the end-of-run review. `review_model` (top level) and
+/// `[roles] critic` still choose the reviewer model.
+#[derive(Deserialize, Default, Debug, Clone, PartialEq, Eq)]
+pub struct ReviewConfig {
+    /// `true` = a run that changed files ends with ONE fresh-context review
+    /// by an independent agent (task, full diff and spec files in; read-only
+    /// tools plus a test-only bash), on `review_model` or else the lead
+    /// model. Its findings go back to the lead as one message. The
+    /// same-context self-check is skipped when it runs. Default `false`.
+    pub independent: Option<bool>,
+    /// Feedback rounds a review may ask for (default 1). Overrides
+    /// `review_max_rounds`.
+    pub max_rounds: Option<u32>,
 }
 
 /// `[verify]` section (Phase-2a D3).
@@ -435,15 +478,42 @@ pub fn config_path() -> Option<PathBuf> {
     dirs::home_dir().map(|home| home.join(".config").join("modron").join("config.toml"))
 }
 
-/// Load config from the default path with process-environment overrides.
+/// Per-run overlay set by the global `--config <path>` flag.
+static CLI_OVERLAY: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Register the `--config <path>` overlay for this process (first call wins).
+pub fn set_cli_overlay(path: PathBuf) {
+    let _ = CLI_OVERLAY.set(path);
+}
+
+/// `MODRON_CONFIG` when it names a TOML file (not a directory). That form is
+/// a per-run overlay merged over the default config, not a replacement.
+fn env_overlay_file() -> Option<PathBuf> {
+    let raw = std::env::var("MODRON_CONFIG")
+        .ok()
+        .filter(|v| !v.is_empty())?;
+    let path = PathBuf::from(raw);
+    (path.extension().is_some_and(|e| e == "toml") || path.is_file()).then_some(path)
+}
+
+/// Load config from the default path with process-environment overrides, then
+/// the per-run overlays (`MODRON_CONFIG` naming a file, then `--config`).
 /// Never fails: see the module docs for the degradation ladder.
 pub fn load() -> Config {
     let env_reader = |key: &str| std::env::var(key).ok();
-    match config_path() {
-        Some(path) => load_from(&path, env_reader),
+    let mut overlays: Vec<PathBuf> = Vec::new();
+    overlays.extend(env_overlay_file());
+    overlays.extend(CLI_OVERLAY.get().cloned());
+    let base = if env_overlay_file().is_some() {
+        dirs::home_dir().map(|h| h.join(".config").join("modron").join("config.toml"))
+    } else {
+        config_path()
+    };
+    match base {
+        Some(path) => load_layered(&path, &overlays, env_reader),
         None => {
             tracing::warn!("no home directory found; skipping config file, using environment only");
-            apply_env(Config::default(), &env_reader)
+            load_layered(Path::new(""), &overlays, env_reader)
         }
     }
 }
@@ -452,14 +522,61 @@ pub fn load() -> Config {
 /// = empty base; malformed file = warn + default base), then `env` overrides
 /// win. The `env` closure makes this side-effect free and testable.
 pub fn load_from(path: &Path, env: impl Fn(&str) -> Option<String>) -> Config {
-    let base = read_config_file(path)
-        .and_then(|src| parse_config(&src))
+    load_layered(path, &[], env)
+}
+
+/// [`load_from`] plus overlay files merged over the base, later overlays
+/// winning. Tables merge key by key; any other value (including arrays) in an
+/// overlay replaces the base value. An unreadable or malformed overlay warns
+/// and is skipped. Env overrides apply last.
+pub fn load_layered(
+    base: &Path,
+    overlays: &[PathBuf],
+    env: impl Fn(&str) -> Option<String>,
+) -> Config {
+    let mut merged = read_config_file(base)
+        .and_then(|src| parse_table(&src, base))
         .unwrap_or_default();
+    for overlay in overlays {
+        match read_config_file(overlay).and_then(|src| parse_table(&src, overlay)) {
+            Some(table) => merge_tables(&mut merged, table),
+            None => tracing::warn!(path = %overlay.display(), "config overlay not applied"),
+        }
+    }
+    let base = match toml::Value::Table(merged).try_into::<Config>() {
+        Ok(config) => config,
+        Err(error) => {
+            tracing::warn!(%error, "malformed config; ignoring it and using defaults");
+            Config::default()
+        }
+    };
     apply_env(base, &env)
 }
 
+fn parse_table(src: &str, path: &Path) -> Option<toml::value::Table> {
+    match toml::from_str::<toml::value::Table>(src) {
+        Ok(table) => Some(table),
+        Err(error) => {
+            tracing::warn!(path = %path.display(), %error, "malformed config file; ignoring it");
+            None
+        }
+    }
+}
+
+/// Deep-merge `over` into `base`; `over` wins on conflicts.
+fn merge_tables(base: &mut toml::value::Table, over: toml::value::Table) {
+    for (key, value) in over {
+        match (base.get_mut(&key), value) {
+            (Some(toml::Value::Table(b)), toml::Value::Table(o)) => merge_tables(b, o),
+            (_, value) => {
+                base.insert(key, value);
+            }
+        }
+    }
+}
+
 /// Read the file. `None` = "no usable file contents" (missing, unreadable,
-/// or — after [`parse_config`] — malformed); a missing file is normal and
+/// or malformed); a missing file is normal and
 /// stays quiet, anything else warns.
 fn read_config_file(path: &Path) -> Option<String> {
     match std::fs::read_to_string(path) {
@@ -476,16 +593,11 @@ fn read_config_file(path: &Path) -> Option<String> {
     }
 }
 
-/// Parse the TOML. Malformed files degrade to `None` (→ defaults) with a
-/// warning; they never fail the run.
+/// Parse one TOML document straight into a [`Config`] (tests only; the
+/// loader merges tables first).
+#[cfg(test)]
 fn parse_config(src: &str) -> Option<Config> {
-    match toml::from_str(src) {
-        Ok(config) => Some(config),
-        Err(error) => {
-            tracing::warn!(%error, "malformed config file; ignoring it and using defaults");
-            None
-        }
-    }
+    toml::from_str(src).ok()
 }
 
 /// Apply env overrides on top of a base config. String keys override when
@@ -538,6 +650,62 @@ mod tests {
         let path = dir.join("config.toml");
         fs::write(&path, contents).expect("write temp config");
         path
+    }
+
+    #[test]
+    fn overlay_keys_win_and_tables_merge_key_by_key() {
+        let dir = tempdir().expect("tempdir");
+        let base = write_config(
+            dir.path(),
+            "default_model = 'base-model'\n[tools]\nbash_interceptor = true\ncompress_output = true\n",
+        );
+        let over = dir.path().join("overlay.toml");
+        fs::write(
+            &over,
+            "default_provider = 'mock'\n[tools]\ncompress_output = false\n",
+        )
+        .unwrap();
+        let config = load_layered(&base, &[over], no_env);
+        assert_eq!(config.default_model.as_deref(), Some("base-model"));
+        assert_eq!(config.default_provider.as_deref(), Some("mock"));
+        let tools = config.tools.expect("tools");
+        assert_eq!(tools.compress_output, Some(false));
+        assert_eq!(tools.bash_interceptor, Some(true));
+    }
+
+    #[test]
+    fn later_overlay_beats_earlier_and_env_beats_overlay() {
+        let dir = tempdir().expect("tempdir");
+        let base = write_config(dir.path(), "default_model = 'a'\n");
+        let o1 = dir.path().join("o1.toml");
+        let o2 = dir.path().join("o2.toml");
+        fs::write(&o1, "default_model = 'b'\n").unwrap();
+        fs::write(&o2, "default_model = 'c'\ndefault_provider = 'p'\n").unwrap();
+        let config = load_layered(&base, &[o1.clone(), o2.clone()], no_env);
+        assert_eq!(config.default_model.as_deref(), Some("c"));
+        let config = load_layered(&base, &[o1, o2], |k| {
+            (k == "MODRON_DEFAULT_MODEL").then(|| "env".to_string())
+        });
+        assert_eq!(config.default_model.as_deref(), Some("env"));
+    }
+
+    #[test]
+    fn missing_or_malformed_overlay_is_skipped_and_base_survives() {
+        let dir = tempdir().expect("tempdir");
+        let base = write_config(dir.path(), "default_model = 'a'\n");
+        let bad = dir.path().join("bad.toml");
+        fs::write(&bad, "default_model = [oops").unwrap();
+        let config = load_layered(&base, &[bad, dir.path().join("nope.toml")], no_env);
+        assert_eq!(config.default_model.as_deref(), Some("a"));
+    }
+
+    #[test]
+    fn overlay_without_a_base_file_still_applies() {
+        let dir = tempdir().expect("tempdir");
+        let over = dir.path().join("o.toml");
+        fs::write(&over, "default_model = 'x'\n").unwrap();
+        let config = load_layered(Path::new("/nonexistent/c.toml"), &[over], no_env);
+        assert_eq!(config.default_model.as_deref(), Some("x"));
     }
 
     #[test]
@@ -804,6 +972,15 @@ mod tests {
     }
 
     #[test]
+    fn cache_ttl_section_parses() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "[cache]\nttl = \"1h\"\n").unwrap();
+        let cache = load_from(&path, |_| None).cache.expect("cache section");
+        assert_eq!(cache.ttl.as_deref(), Some("1h"));
+    }
+
+    #[test]
     fn compaction_and_verify_sections_parse() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
@@ -955,5 +1132,59 @@ mod roles_config_tests {
     fn no_roles_table_means_no_roles() {
         let config = parse_config("default_model = 'm'\n").expect("the file parses");
         assert!(model_roles(&config).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod overlay_tests {
+    use super::*;
+
+    /// Item 4: `[tools] compress_output` is settable from an overlay. The
+    /// value is what `main` hands to `modron_tools::compress::configure`
+    /// for every run (headless included), so an ablation needs no edit to
+    /// the user's own config.toml.
+    #[test]
+    fn compress_output_can_be_set_by_an_overlay() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("config.toml");
+        std::fs::write(&base, "[tools]\ncompress_output = true\n").unwrap();
+        let over = dir.path().join("ablate.toml");
+        std::fs::write(&over, "[tools]\ncompress_output = false\n").unwrap();
+        let cfg = load_layered(&base, &[over], |_| None);
+        assert_eq!(cfg.tools.and_then(|t| t.compress_output), Some(false));
+    }
+}
+
+#[cfg(test)]
+mod review_config_tests {
+    use super::*;
+
+    #[test]
+    fn review_section_parses_and_defaults_off() {
+        let cfg = parse_config("[review]\nindependent = true\nmax_rounds = 2\n").unwrap();
+        let review = cfg.review.expect("review");
+        assert_eq!(review.independent, Some(true));
+        assert_eq!(review.max_rounds, Some(2));
+        assert!(parse_config("default_model = 'm'\n")
+            .unwrap()
+            .review
+            .is_none());
+    }
+}
+
+#[cfg(test)]
+mod preflight_config_tests {
+    use super::*;
+
+    #[test]
+    fn tools_preflight_parses_and_defaults_unset() {
+        let cfg = parse_config("[tools]\npreflight = true\n").unwrap();
+        assert_eq!(cfg.tools.unwrap().preflight, Some(true));
+        assert!(parse_config("[tools]\ncompress_output = false\n")
+            .unwrap()
+            .tools
+            .unwrap()
+            .preflight
+            .is_none());
     }
 }

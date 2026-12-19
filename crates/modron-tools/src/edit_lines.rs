@@ -5,7 +5,9 @@
 //! when every line in the range still matches what the model read. Any drift
 //! refuses the whole edit and leaves the file untouched.
 
-use crate::common::{arg_str, check_write_path, opt_usize, resolve_path, tool_err};
+use crate::common::{
+    arg_str, check_write_path, opt_usize, read_gate_message, resolve_path, tool_err,
+};
 use crate::reduce::reduce_output;
 use crate::validate::validate_args;
 use async_trait::async_trait;
@@ -135,9 +137,10 @@ impl Tool for EditLinesTool {
             if gate_key.is_file() && !engine.tools.read_gate.seen_in(ctx.session_id, &gate_key) {
                 return Ok(tool_err(
                     NAME,
-                    format!(
-                        "read-before-edit gate: read `{raw_path}` first — edits to files the \
-                         session has not read are blocked"
+                    read_gate_message(
+                        raw_path,
+                        &gate_key,
+                        "line hashes cannot be known without a read",
                     ),
                     MAX_BYTES,
                 ));
@@ -308,6 +311,26 @@ mod tests {
             session_id: None,
         };
         EditLinesTool.execute(args, &ctx).await.expect("execute")
+    }
+
+    #[tokio::test]
+    async fn hash_anchored_edits_to_an_unread_file_stay_gated() {
+        let dir = tempdir().unwrap();
+        let ctx = crate::common::gated_ctx(dir.path());
+        let file = dir.path().join("f.txt");
+        std::fs::write(&file, "a\nb\nc\n").unwrap();
+        let out = EditLinesTool
+            .execute(
+                json!({"path": "f.txt", "start_line": 2, "end_line": 2,
+                       "expected_hashes": hashes(&["b"]), "new_text": "B\n"}),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(out.is_error);
+        assert!(out.content.contains("read-before-edit gate"), "{out:?}");
+        assert!(out.content.contains("(3 lines)"), "{out:?}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "a\nb\nc\n");
     }
 
     fn hashes(lines: &[&str]) -> Value {

@@ -1,6 +1,8 @@
 //! `write` tool (LEDGER T1) — create or overwrite text files.
 
-use crate::common::{arg_str, check_write_path, opt_bool, resolve_path, tool_err};
+use crate::common::{
+    arg_str, check_write_path, opt_bool, read_gate_message, resolve_path, tool_err,
+};
 use crate::reduce::reduce_output;
 use crate::validate::validate_args;
 use async_trait::async_trait;
@@ -65,10 +67,7 @@ impl Tool for WriteTool {
             if path.is_file() && !engine.tools.read_gate.seen_in(ctx.session_id, &path) {
                 return Ok(tool_err(
                     NAME,
-                    format!(
-                        "read-before-edit gate: read `{raw_path}` first — overwriting a file the \
-                         session has not read is blocked",
-                    ),
+                    read_gate_message(raw_path, &path, "overwriting it blind is blocked"),
                     MAX_BYTES,
                 ));
             }
@@ -176,6 +175,29 @@ mod tests {
             session_id: None,
         };
         WriteTool.execute(args, &ctx).await.expect("execute")
+    }
+
+    #[tokio::test]
+    async fn overwriting_an_unread_file_is_still_gated_with_an_actionable_message() {
+        let dir = tempdir().unwrap();
+        let ctx = crate::common::gated_ctx(dir.path());
+        let file = dir.path().join("old.txt");
+        std::fs::write(&file, "a\nb\n").unwrap();
+        let args = json!({"path": "old.txt", "content": "new", "overwrite": true});
+        let out = WriteTool.execute(args.clone(), &ctx).await.unwrap();
+        assert!(out.is_error);
+        assert!(out.content.contains("(2 lines)"), "{out:?}");
+        assert!(out.content.contains("call `read`"), "{out:?}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "a\nb\n");
+        // A brand-new file and a file that was read both pass.
+        let fresh = WriteTool
+            .execute(json!({"path": "fresh.txt", "content": "x"}), &ctx)
+            .await
+            .unwrap();
+        assert!(!fresh.is_error, "{fresh:?}");
+        ctx.engine.as_ref().unwrap().tools.read_gate.mark(&file);
+        let ok = WriteTool.execute(args, &ctx).await.unwrap();
+        assert!(!ok.is_error, "{ok:?}");
     }
 
     #[tokio::test]

@@ -1533,15 +1533,17 @@ pub fn plain_route_reason(reason: &str) -> String {
     let mut rest = reason.trim();
     // A forced model (`--provider` with `--model`, pair mode's lead, an
     // agent's own model, a role) still carries the router's verdict after
-    // the dash, but the router did not choose it: say who did.
-    for (label, plain) in [
-        ("pin: forced model ", "pinned"),
-        ("persona: forced model ", "set by the agent"),
-        ("role: forced model ", "set for this role"),
-    ] {
-        if rest.starts_with(label) {
-            return plain.to_string();
+    // the dash, but the router did not choose it: say who did. A label the
+    // table does not know (`pinned by --model`, `set in config`,
+    // `pair lead`, from `ForcedSelector::pin_labeled`) names itself.
+    if let Some((label, _)) = rest.split_once(": forced model ") {
+        return match label {
+            "pin" => "pinned",
+            "persona" => "set by the agent",
+            "role" => "set for this role",
+            named => named,
         }
+        .to_string();
     }
     // Wrappers that only say which router decided: the inner reason is the
     // one worth reading.
@@ -1554,7 +1556,11 @@ pub fn plain_route_reason(reason: &str) -> String {
         }
     }
     let lower = rest.to_ascii_lowercase();
-    let plain = if lower.starts_with("budget pressure") {
+    let plain = if lower.starts_with("pinned by ") {
+        // A pin without a router verdict (`pinned by /model`) names itself.
+        let end = rest.find(':').unwrap_or(rest.len());
+        return rest[..end].trim().to_string();
+    } else if lower.starts_with("budget pressure") {
         "budget nearly spent"
     } else if lower.starts_with("config override") {
         "set in config"
@@ -3778,6 +3784,15 @@ mod tests {
             ),
             ("config override: action=Plan \u{2192} m", "set in config"),
             ("budget pressure: $0.20 remaining of the cap \u{2192} cheap tier", "budget nearly spent"),
+            (
+                "pinned by --model: forced model m \u{2014} learned: cos(cheap)=0.3 cos(strong)=0.2 \u{2192} Cheap tier",
+                "pinned by --model",
+            ),
+            ("set in config: forced model m \u{2014} heuristic: cheap tier", "set in config"),
+            ("pinned by --provider: forced model m \u{2014} x \u{2192} Strong tier", "pinned by --provider"),
+            ("pinned by /model", "pinned by /model"),
+            ("pair lead: forced model m \u{2014} x \u{2192} Cheap tier", "pair lead"),
+            ("persona: forced model m \u{2014} x \u{2192} Cheap tier", "set by the agent"),
             ("default", "default"),
             (
                 "pin: forced model m \u{2014} heuristic: action=Chat, short task (12 chars) \u{2192} cheap tier",

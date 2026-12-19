@@ -489,6 +489,10 @@ struct Cli {
     task: Option<String>,
     #[command(subcommand)]
     command: Option<Command>,
+    /// Per-run config overlay: a TOML file merged over
+    /// ~/.config/modron/config.toml (overlay keys win).
+    #[arg(long = "config", value_name = "PATH", global = true)]
+    config_overlay: Option<PathBuf>,
     /// Provider to use (default: config `default_provider`, else "anthropic").
     #[arg(long, value_enum, global = true)]
     provider: Option<ProviderChoice>,
@@ -608,6 +612,13 @@ async fn main() {
              flags before it are modron's, not the app's"
         );
         std::process::exit(2);
+    }
+    if let Some(overlay) = &cli.config_overlay {
+        if !overlay.is_file() {
+            eprintln!("error: --config {}: no such file", overlay.display());
+            std::process::exit(2);
+        }
+        config::set_cli_overlay(overlay.clone());
     }
     init_tracing(cli.verbose, tui_session(&cli));
     let verbose = cli.verbose;
@@ -1325,7 +1336,14 @@ fn build_agent_opt(
     }
     // `[tools] compress_output` (MODRON_COMPRESS_OUTPUT wins): bash output
     // trimming is process-wide, set once here before any tool runs.
-    modron_tools::compress::configure(cfg.tools.as_ref().and_then(|t| t.compress_output));
+    modron_tools::compress::configure(compress_setting(cfg));
+    // `[cache] ttl`: prompt-cache lifetime, process-wide, body-only.
+    if let Some(value) = cfg.cache.as_ref().and_then(|c| c.ttl.as_deref()) {
+        match modron_providers::CacheTtl::parse(value) {
+            Some(ttl) => modron_providers::set_cache_ttl(ttl),
+            None => anyhow::bail!("[cache].ttl must be \"5m\" or \"1h\", got \"{value}\""),
+        }
+    }
     // Precedence: engine default < [compaction] in config.toml < CLI flags.
     let mut compaction = CompactionPolicy::default();
     if let Some(section) = &cfg.compaction {
@@ -1529,6 +1547,11 @@ fn build_agent_opt(
             .as_ref()
             .and_then(|t| t.bash_interceptor)
             .unwrap_or(true),
+        shell_preflight: cfg
+            .tools
+            .as_ref()
+            .and_then(|t| t.preflight)
+            .unwrap_or(false),
         // config.toml top-level `escalate_on_check_failure = "<model id>"`:
         // one verify-failure escalation turn on that model (None = off).
         escalate_on_check_failure: cfg.escalate_on_check_failure.clone(),
@@ -1541,6 +1564,13 @@ fn build_agent_opt(
                 model,
                 max_rounds: cfg.review_max_rounds.unwrap_or(1),
             }),
+        delegation_policy: None,
+        review_independent: cfg
+            .review
+            .as_ref()
+            .and_then(|r| r.independent)
+            .unwrap_or(false),
+        review_max_rounds: cfg.review.as_ref().and_then(|r| r.max_rounds),
         review_diff_source: None,
         on_delta: sinks.on_delta,
         on_tool_event: sinks.on_tool_event,
@@ -1642,7 +1672,7 @@ fn build_agent_opt(
     // tier so the model sees it in the schema and auto-delegates
     // (oh-my-pi pattern): background subagents via `delegate_status`,
     // isolated worktrees via `merge_worktree`.
-    registry.register(Arc::new(modron_tools::DelegateTool));
+    registry.register(Arc::new(modron_tools::DelegateTool::default()));
     // The standing plan (2026-11-11): measurable subtasks + statuses,
     // re-injected every turn so long goals stay on track.
     registry.register(Arc::new(modron_tools::PlanTool));
@@ -1723,7 +1753,23 @@ fn build_agent_opt(
                 partner_agent(pair),
             );
         }
+        // A `delegate` that names no agent goes to the partner (cheap
+        // model), not to a general child on the lead's model. The tool
+        // description tells the lead so; it is not in the system prompt.
+        registry.register(Arc::new(
+            modron_tools::DelegateTool::with_default_agent(
+                modron_router::pair::PARTNER_AGENT,
+                pair.partner.0.clone(),
+            )
+            .with_max_parallel(pair.max_parallel),
+        ));
         engine_config.role_prompt = lead_prompt(pair);
+        engine_config.delegation_policy =
+            pair.policy_min_units
+                .map(|min_units| modron_core::DelegationPolicy {
+                    min_units,
+                    agent: modron_router::pair::PARTNER_AGENT.to_string(),
+                });
         if pair.keep_warm {
             engine_config.keep_warm = Some(PAIR_KEEP_WARM_EVERY);
         }
@@ -1765,10 +1811,11 @@ fn build_agent_opt(
             None => match &pair {
                 // Pair mode replaces per-turn routing: every lead turn runs
                 // on the lead model; the partner runs as the `partner` agent.
-                Some(pair) => Arc::new(modron_core::subagent::ForcedSelector::pin(
+                Some(pair) => Arc::new(modron_core::subagent::ForcedSelector::pin_labeled(
                     router,
                     pair.lead.0.clone(),
                     pair.lead.1.clone(),
+                    "pair lead",
                 )),
                 None => router,
             },
@@ -1786,10 +1833,11 @@ fn build_agent_opt(
             // fallback must never silently swap it.
             tier_fallbacks = None;
             // A pin (H7c): roles yield to it, exactly like a persona model.
-            Arc::new(modron_core::subagent::ForcedSelector::pin(
+            Arc::new(modron_core::subagent::ForcedSelector::pin_labeled(
                 router,
                 engine_config.default_model.clone(),
                 choice.id(),
+                pin_reason_label(cli.model.is_some(), cfg.default_model.is_some()),
             )) as Arc<dyn modron_core::ModelSelector>
         }
         _ => router,
@@ -1807,6 +1855,18 @@ fn build_agent_opt(
         store,
         resume: cli.resume.flatten(),
     })
+}
+
+/// What the per-turn model row says about a `--provider` pin: the flag that
+/// chose the model, the config default, or only the provider.
+fn pin_reason_label(model_flag: bool, config_default: bool) -> &'static str {
+    if model_flag {
+        "pinned by --model"
+    } else if config_default {
+        "set in config"
+    } else {
+        "pinned by --provider"
+    }
 }
 
 /// Every factory-buildable provider id except "mock" (what a session can
@@ -2396,8 +2456,13 @@ struct PairPlan {
     full_context: bool,
     /// The partner keeps its session across hand-offs.
     persistent: bool,
+    /// Partner instances of one batch that run at once.
+    max_parallel: usize,
     /// Keep an Anthropic lead's prompt cache warm while the partner works.
     keep_warm: bool,
+    /// `[pair] policy = "auto"`: the independent-unit count that triggers the
+    /// one delegation steer. `None` = policy off.
+    policy_min_units: Option<usize>,
 }
 
 /// Whether pair mode runs, and with which models. `--no-pair` and
@@ -2470,7 +2535,9 @@ fn resolve_pair(
                 .unwrap_or(pair::DEFAULT_PARTNER_BUDGET_TOKENS),
             full_context: pcfg.handoff_context.as_deref() != Some("brief"),
             persistent: pcfg.persistent.unwrap_or(true),
+            max_parallel: pcfg.max_parallel.unwrap_or(4).clamp(1, 8),
             keep_warm: pcfg.keep_warm.unwrap_or(true),
+            policy_min_units: delegation_policy_units(&pcfg),
         }),
         _ => {
             if asked {
@@ -2483,15 +2550,39 @@ fn resolve_pair(
     }
 }
 
+/// `[tools] compress_output` from the loaded config (overlay included). The
+/// one call site is `build_agent_opt`, which every run uses, headless ones
+/// included.
+fn compress_setting(cfg: &config::Config) -> Option<bool> {
+    cfg.tools.as_ref().and_then(|t| t.compress_output)
+}
+
+/// `[pair] policy`: `Some(units)` for `auto`, `None` for `off` or unset. An
+/// unknown value is reported and treated as off.
+fn delegation_policy_units(pcfg: &config::PairConfig) -> Option<usize> {
+    match pcfg.policy.as_deref().map(str::trim) {
+        None | Some("") | Some("off") => None,
+        Some("auto") => Some(pcfg.auto_min_units.unwrap_or(6).max(1)),
+        Some(other) => {
+            eprintln!("note: [pair] policy `{other}` is not `off` or `auto`; using `off`");
+            None
+        }
+    }
+}
+
 /// Role instructions of the built-in partner agent.
 const PARTNER_INSTRUCTIONS: &str =
-    "You are the partner in a pair: a lead model hands you one piece of a larger task. \
-Work through it with your tools until it is done or you are truly stuck, and run the tests or \
-commands that prove it. Then reply with a short report in this shape:\n\
+    "You are the partner in a pair: a lead model hands you one piece of a larger task, and other \
+partners may be working on other pieces at the same time, so touch only your own files. Work \
+through it with your tools until it is done or you are truly stuck, and run the tests or commands \
+that prove it. Put independent tool calls (several reads, searches or edits of different files) \
+in one turn instead of one per turn. Then reply with a short report, under 150 words, in this \
+shape:\n\
 Result: done, partly done, or blocked, in one line.\n\
-Changes: each file you changed and what changed.\n\
-Evidence: the commands you ran and what they showed.\n\
-Open issues: what is left, what you were unsure of, and what you would do next.";
+Changes: one line per file, what changed.\n\
+Evidence: the command you ran and its pass or fail line.\n\
+Open issues: only what is left or unsure.\n\
+Never paste code, diffs or file contents into the report, and do not repeat the task.";
 
 /// The built-in `partner` agent for a pair (a user agent of that name wins).
 fn partner_agent(pair: &PairPlan) -> modron_core::PersonaSpec {
@@ -4155,7 +4246,7 @@ fn print_usage_table(events: &[SessionEvent]) -> anyhow::Result<()> {
     println!();
     println!(
         "usage per model (provider-reported; cost is ESTIMATED from the catalog; \
-         cache hit = cached/(input+cached)):"
+         cache hit = cached/input):"
     );
     println!(
         "{:<24} {:>10} {:>10} {:>10} {:>10} {:>14}",
@@ -4220,10 +4311,11 @@ fn print_subagent_split(order: &[String], per_model: &HashMap<String, Usage>) {
 }
 
 /// Provider-reported cache-hit rate as a rounded percentage: cached input
-/// over all input (cached tokens ride outside `input_tokens` on some
-/// providers). `0%` when nothing was cached — never a blank or a guess.
+/// over all input (`cached_input_tokens` is the cache-read PORTION of
+/// `input_tokens`, see modron-types `Usage`). `0%` when nothing was
+/// cached - never a blank or a guess.
 fn cache_hit_column(usage: &Usage) -> String {
-    let all_input = usage.input_tokens + usage.cached_input_tokens;
+    let all_input = usage.input_tokens;
     if all_input == 0 {
         return "0%".to_string();
     }
@@ -4252,6 +4344,37 @@ fn print_usage_row(model: &str, usage: &Usage, cost: f64) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_provider_pin_names_what_pinned_the_model() {
+        assert_eq!(pin_reason_label(true, true), "pinned by --model");
+        assert_eq!(pin_reason_label(false, true), "set in config");
+        assert_eq!(pin_reason_label(false, false), "pinned by --provider");
+    }
+
+    #[test]
+    fn a_labeled_pin_leads_the_reason_with_its_label() {
+        use modron_core::ModelSelector;
+        let inner: Arc<dyn ModelSelector> = Arc::new(modron_router::HeuristicSelector::default());
+        let pin = modron_core::subagent::ForcedSelector::pin_labeled(
+            inner,
+            "claude-sonnet-5-5",
+            "anthropic",
+            pin_reason_label(true, false),
+        );
+        let choice = pin.select(&modron_core::SelectRequest {
+            task: "rename a function".into(),
+            action: modron_core::ActionKind::Edit,
+            context_tokens: 100,
+            budget_remaining_usd: None,
+        });
+        assert_eq!(choice.model, "claude-sonnet-5-5");
+        assert!(
+            choice.reason.starts_with("pinned by --model: "),
+            "{}",
+            choice.reason
+        );
+        assert!(pin.pinned());
+    }
 
     #[test]
     fn only_bare_modron_and_modron_tui_start_the_app() {
@@ -4507,6 +4630,41 @@ mod tests {
     }
 
     #[test]
+    fn an_overlay_switches_output_compression_for_a_headless_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("config.toml");
+        std::fs::write(&base, "[tools]\ncompress_output = true\n").unwrap();
+        let over = dir.path().join("ablate.toml");
+        std::fs::write(&over, "[tools]\ncompress_output = false\n").unwrap();
+        let plain = config::load_layered(&base, &[], |_| None);
+        assert_eq!(compress_setting(&plain), Some(true));
+        let ablated = config::load_layered(&base, std::slice::from_ref(&over), |_| None);
+        assert_eq!(compress_setting(&ablated), Some(false));
+        // The env switch still wins over any file (see `compress::configure`).
+        assert_eq!(compress_setting(&config::Config::default()), None);
+    }
+
+    #[test]
+    fn pair_policy_is_off_by_default_and_auto_is_opt_in() {
+        let off = pair_for(&[], &config::Config::default(), &["anthropic"]).unwrap();
+        assert_eq!(off.policy_min_units, None);
+        let with = |policy: Option<&str>, units: Option<usize>| config::Config {
+            pair: Some(config::PairConfig {
+                policy: policy.map(String::from),
+                auto_min_units: units,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let units =
+            |cfg: &config::Config| pair_for(&[], cfg, &["anthropic"]).unwrap().policy_min_units;
+        assert_eq!(units(&with(Some("auto"), None)), Some(6));
+        assert_eq!(units(&with(Some("auto"), Some(3))), Some(3));
+        assert_eq!(units(&with(Some("off"), Some(3))), None);
+        assert_eq!(units(&with(Some("bogus"), None)), None);
+    }
+
+    #[test]
     fn pair_mode_stays_off_without_a_partner() {
         assert!(pair_for(&[], &config::Config::default(), &["mock"]).is_none());
         assert!(pair_for(&[], &config::Config::default(), &["ollama"]).is_none());
@@ -4537,6 +4695,49 @@ mod tests {
         assert!(lead_prompt(&plan).contains("deepseek-flash"));
     }
 
+    /// The partner's role text is paid on every hand-off: keep it small, and
+    /// keep the report short (what changed, the test result, what is open).
+    #[test]
+    fn partner_instructions_ask_for_a_short_report_and_batched_calls() {
+        let text = PARTNER_INSTRUCTIONS;
+        for phrase in [
+            "under 150 words",
+            "Never paste code, diffs or file contents",
+            "one turn instead of one per turn",
+            "touch only your own files",
+            "Result:",
+            "Changes:",
+            "Evidence:",
+            "Open issues:",
+        ] {
+            assert!(text.contains(phrase), "{phrase}");
+        }
+        // About 4 characters per token: under 200 tokens.
+        assert!(text.len() < 800, "{} chars", text.len());
+    }
+
+    #[test]
+    fn pair_max_parallel_defaults_to_four_and_is_clamped() {
+        let with = |n: Option<usize>| config::Config {
+            pair: Some(config::PairConfig {
+                max_parallel: n,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let plan = |n| {
+            pair_for(&[], &with(n), &["anthropic"])
+                .unwrap()
+                .max_parallel
+        };
+        assert_eq!(plan(None), 4);
+        assert_eq!(plan(Some(6)), 6);
+        assert_eq!(plan(Some(0)), 1);
+        assert_eq!(plan(Some(50)), 8);
+        let cfg: config::Config = toml::from_str("[pair]\nmax_parallel = 6\n").unwrap();
+        assert_eq!(cfg.pair.unwrap().max_parallel, Some(6));
+    }
+
     #[test]
     fn provider_choice_ids_match_factory_names() {
         assert_eq!(ProviderChoice::Anthropic.id(), "anthropic");
@@ -4565,7 +4766,7 @@ mod tests {
     #[test]
     fn cache_hit_column_is_provider_reported_share() {
         let usage = Usage {
-            input_tokens: 750,
+            input_tokens: 1000,
             output_tokens: 10,
             cached_input_tokens: 250,
         };

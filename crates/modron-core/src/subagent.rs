@@ -265,6 +265,17 @@ impl ForcedSelector {
         Self::labeled(inner, model, provider, "pin")
     }
 
+    /// A pin with its own label, which leads the reason and is what the
+    /// user reads (`pinned by --model`, `set in config`, `pair lead`).
+    pub fn pin_labeled(
+        inner: Arc<dyn ModelSelector>,
+        model: impl Into<String>,
+        provider: impl Into<String>,
+        label: &'static str,
+    ) -> Self {
+        Self::labeled(inner, model, provider, label)
+    }
+
     /// A configured [`crate::ModelRoles`] model forced onto a child. Does
     /// not pin: the reason string says `role`.
     pub fn role(
@@ -334,6 +345,14 @@ pub struct ExploreReport {
 /// The model inside a delegated usage label (`subagent (delegate:
 /// deepseek-flash)` -> `deepseek-flash`); `None` for any other label.
 pub fn delegated_model(label: &str) -> Option<&str> {
+    // `review (claude-opus-5-5)`: the independent reviewer's own usage row.
+    if let Some(model) = label
+        .strip_prefix("review (")
+        .and_then(|rest| rest.strip_suffix(')'))
+    {
+        let model = model.trim();
+        return (!model.is_empty()).then_some(model);
+    }
     let inner = label.strip_prefix("subagent (")?.strip_suffix(')')?;
     let (_, model) = inner.split_once(": ")?;
     let model = model.trim();
@@ -526,6 +545,66 @@ pub async fn explore(parent: &Engine, task: &str, budget_tokens: u64) -> Result<
     .await
 }
 
+/// An independent reviewer run: a fresh child with `read`, `grep`, `glob` and
+/// a guarded `bash`, on `persona` (its system prompt, model and turn cap),
+/// and a token budget. It does not take the `subagent` model role: the
+/// reviewer model is the persona's, or the parent's routing.
+pub async fn review_child(
+    parent: &Engine,
+    prompt: &str,
+    persona: &crate::PersonaSpec,
+    budget_tokens: u64,
+) -> Result<ExploreReport> {
+    let label = child_label("reviewer", None, "independent review");
+    let tools: Vec<String> = crate::review::INDEPENDENT_REVIEWER_TOOLS
+        .iter()
+        .map(|t| t.to_string())
+        .collect();
+    delegate_owned_inner(
+        ChildOwner::default().review_only(),
+        Some(&label),
+        parent,
+        prompt,
+        Some(persona),
+        Some(&tools),
+        budget_tokens,
+        None,
+        false,
+    )
+    .await
+}
+
+/// `bash` for an independent reviewer: runs the inner tool only for commands
+/// [`crate::review::reviewer_bash_allowed`] accepts.
+struct ReviewerBash(Arc<dyn crate::Tool>);
+
+#[async_trait]
+impl crate::Tool for ReviewerBash {
+    fn spec(&self) -> crate::ToolSpec {
+        let mut spec = self.0.spec();
+        spec.description = format!(
+            "{} In this review only test, build and read-only commands run; \
+             writes and redirects are refused.",
+            spec.description
+        );
+        spec
+    }
+
+    async fn execute(
+        &self,
+        args: serde_json::Value,
+        ctx: &crate::ToolCtx,
+    ) -> Result<crate::ToolOutcome> {
+        let command = args.get("command").and_then(|c| c.as_str()).unwrap_or("");
+        match crate::review::reviewer_bash_allowed(command) {
+            Ok(()) => self.0.execute(args, ctx).await,
+            Err(reason) => Ok(crate::ToolOutcome::err(format!(
+                "refused in review: {reason}"
+            ))),
+        }
+    }
+}
+
 /// Characters of a task kept when it stands in for a missing description.
 const LABEL_TASK_CHARS: usize = 40;
 
@@ -610,6 +689,10 @@ pub struct ChildOwner {
     /// Continue this earlier child session instead of starting a new one
     /// (a persistent agent's next hand-off).
     pub resume: Option<SessionId>,
+    /// An independent reviewer child: its `bash` runs only test, build and
+    /// read-only commands ([`crate::review::reviewer_bash_allowed`]) and is
+    /// pre-approved, so a review never prompts.
+    pub review_only: bool,
 }
 
 impl ChildOwner {
@@ -622,12 +705,22 @@ impl ChildOwner {
             token: session.and_then(|s| crate::run_scope().token(s)),
             background: false,
             resume: None,
+            review_only: false,
         }
     }
 
     /// The same child, continuing the child session `resume`.
     pub fn resuming(self, resume: Option<SessionId>) -> Self {
         Self { resume, ..self }
+    }
+
+    /// The same child as an independent reviewer (see
+    /// [`ChildOwner::review_only`]).
+    pub fn review_only(self) -> Self {
+        Self {
+            review_only: true,
+            ..self
+        }
     }
 
     /// The same child, detached (see [`ChildOwner::background`]).
@@ -895,7 +988,11 @@ async fn run_child(
         };
         if allowed {
             if let Some(tool) = parent.tools.get(&spec.name) {
-                registry.register(Arc::clone(tool));
+                if owner.review_only && spec.name == "bash" {
+                    registry.register(Arc::new(ReviewerBash(Arc::clone(tool))));
+                } else {
+                    registry.register(Arc::clone(tool));
+                }
                 // Carry the parent's essential/discoverable tiering: a
                 // tool the parent stubs stays a stub in the child, so the
                 // child's prompt prefix keeps the same small-schema shape
@@ -1010,6 +1107,11 @@ async fn run_child(
         subagent_id.clone(),
         label.clone(),
     );
+    if owner.review_only {
+        // Pre-approved: the guard on `bash` is the restriction, and a review
+        // must not stop to ask the user.
+        config.approvals.allow.push("bash".to_string());
+    }
     // H3d: the child's own steer inbox (the parent's is never inherited).
     // `steer_agent` pushes into it; the run loop drains it between turns.
     let steer = Arc::new(crate::SteerInbox::new());
@@ -1343,6 +1445,11 @@ mod label_tests {
             Some("deepseek-flash")
         );
         assert_eq!(delegated_model("subagent (delegate)"), None);
+        assert_eq!(
+            delegated_model("review (claude-opus-5-5)"),
+            Some("claude-opus-5-5")
+        );
+        assert_eq!(delegated_model("review ()"), None);
         assert_eq!(delegated_model("claude-opus-5-5"), None);
         assert_eq!(delegated_model("subagent (delegate: )"), None);
     }

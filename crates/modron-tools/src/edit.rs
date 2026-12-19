@@ -1,6 +1,8 @@
 //! `edit` tool (LEDGER T1) — exact string replacement in text files.
 
-use crate::common::{arg_str, check_write_path, opt_bool, resolve_path, tool_err};
+use crate::common::{
+    arg_str, check_write_path, opt_bool, read_gate_message, resolve_path, tool_err,
+};
 use crate::reduce::reduce_output;
 use crate::validate::validate_args;
 use async_trait::async_trait;
@@ -71,23 +73,16 @@ impl Tool for EditTool {
         };
         let replace_all = opt_bool(&args, "replace_all").unwrap_or(false);
 
-        // Hard read-before-edit gate (Phase 13): an existing file must have
-        // been read this session. Blind edits are the top source of
-        // destroyed-work bugs; the fix is one read away. The gate keys on the
-        // lexical path, the same key `read` records.
-        if let Some(engine) = &ctx.engine {
-            let gate_key = resolve_path(&ctx.working_dir, raw_path);
-            if gate_key.is_file() && !engine.tools.read_gate.seen_in(ctx.session_id, &gate_key) {
-                return Ok(tool_err(
-                    NAME,
-                    format!(
-                        "read-before-edit gate: read `{raw_path}` first — edits to files the \
-                         session has not read are blocked",
-                    ),
-                    MAX_BYTES,
-                ));
-            }
-        }
+        // Read-before-edit gate (Phase 13), relaxed for exact edits: a file
+        // the session has not read may still be edited when `old_string`
+        // matches it exactly once (or any number of times with
+        // `replace_all`) -- an exact-match replacement is not blind. The
+        // gate keys on the lexical path, the same key `read` records.
+        let gate = ctx.engine.as_ref().and_then(|engine| {
+            let key = resolve_path(&ctx.working_dir, raw_path);
+            (key.is_file() && !engine.tools.read_gate.seen_in(ctx.session_id, &key))
+                .then_some((engine, key))
+        });
 
         let content = match tokio::fs::read_to_string(&path).await {
             Ok(content) => content,
@@ -104,6 +99,13 @@ impl Tool for EditTool {
         }
         let count = content.matches(old).count();
         if count == 0 {
+            if let Some((_, key)) = &gate {
+                return Ok(tool_err(
+                    NAME,
+                    read_gate_message(raw_path, key, "`old_string` was not found in it"),
+                    MAX_BYTES,
+                ));
+            }
             return Ok(tool_err(
                 NAME,
                 format!("`old_string` not found in {}", path.display()),
@@ -120,6 +122,11 @@ impl Tool for EditTool {
                 ),
                 MAX_BYTES,
             ));
+        }
+        // The exact match proved the model knows this text: count the file
+        // as read from here on.
+        if let Some((engine, key)) = &gate {
+            engine.tools.read_gate.mark_in(ctx.session_id, key);
         }
         let replaced = if replace_all { count } else { 1 };
         let updated = if replace_all {
@@ -209,6 +216,89 @@ mod tests {
             session_id: None,
         };
         EditTool.execute(args, &ctx).await.expect("execute")
+    }
+
+    fn gated(dir: &std::path::Path) -> (ToolCtx, std::path::PathBuf) {
+        (crate::common::gated_ctx(dir), dir.join("f.txt"))
+    }
+
+    #[tokio::test]
+    async fn an_exact_unique_match_edits_an_unread_file_and_marks_it_read() {
+        let dir = tempdir().unwrap();
+        let (ctx, file) = gated(dir.path());
+        std::fs::write(&file, "alpha\nbeta\n").unwrap();
+        let args = json!({"path": "f.txt", "old_string": "alpha", "new_string": "ALPHA"});
+        let out = EditTool.execute(args, &ctx).await.unwrap();
+        assert!(!out.is_error, "{out:?}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "ALPHA\nbeta\n");
+        let gate = &ctx.engine.as_ref().unwrap().tools.read_gate;
+        assert!(gate.seen_in(None, &file), "marked read after the edit");
+    }
+
+    #[tokio::test]
+    async fn replace_all_on_an_unread_file_needs_at_least_one_match() {
+        let dir = tempdir().unwrap();
+        let (ctx, file) = gated(dir.path());
+        std::fs::write(&file, "x x x\n").unwrap();
+        let ok = EditTool
+            .execute(
+                json!({"path": "f.txt", "old_string": "x", "new_string": "y", "replace_all": true}),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!ok.is_error, "{ok:?}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "y y y\n");
+    }
+
+    #[tokio::test]
+    async fn an_unmatched_edit_to_an_unread_file_is_refused_with_the_line_count() {
+        let dir = tempdir().unwrap();
+        let (ctx, file) = gated(dir.path());
+        std::fs::write(&file, "one\ntwo\nthree\n").unwrap();
+        let out = EditTool
+            .execute(
+                json!({"path": "f.txt", "old_string": "nope", "new_string": "y"}),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(out.is_error);
+        assert!(out.content.contains("read-before-edit gate"), "{out:?}");
+        assert!(out.content.contains("(3 lines)"), "{out:?}");
+        assert!(out.content.contains("call `read`"), "{out:?}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "one\ntwo\nthree\n");
+        assert!(!ctx
+            .engine
+            .as_ref()
+            .unwrap()
+            .tools
+            .read_gate
+            .seen_in(None, &file));
+    }
+
+    #[tokio::test]
+    async fn an_ambiguous_edit_to_an_unread_file_is_refused_and_leaves_it_unread() {
+        let dir = tempdir().unwrap();
+        let (ctx, file) = gated(dir.path());
+        std::fs::write(&file, "a\na\n").unwrap();
+        let out = EditTool
+            .execute(
+                json!({"path": "f.txt", "old_string": "a", "new_string": "b"}),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(out.is_error);
+        assert!(out.content.contains("appears 2 times"), "{out:?}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "a\na\n");
+        assert!(!ctx
+            .engine
+            .as_ref()
+            .unwrap()
+            .tools
+            .read_gate
+            .seen_in(None, &file));
     }
 
     /// The edit-10-blank-lines task with the default tool: one exact-string

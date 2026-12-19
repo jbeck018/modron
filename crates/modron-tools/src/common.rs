@@ -150,6 +150,25 @@ pub(crate) fn check_write_path(
 
 /// Extracts an optional non-negative integer argument. Accepts integral
 /// floats (`2000.0`) because some providers serialize integers that way.
+/// The read-before-edit refusal, made actionable: names the file, its line
+/// count (so the model can pick a `read` range) and what to do next. `why`
+/// says what the tool was about to do.
+pub(crate) fn read_gate_message(raw_path: &str, resolved: &Path, why: &str) -> String {
+    let lines = std::fs::metadata(resolved)
+        .ok()
+        .filter(|m| m.len() <= 16 * 1024 * 1024)
+        .and_then(|_| std::fs::read(resolved).ok())
+        .map(|b| {
+            b.iter().filter(|&&c| c == b'\n').count()
+                + usize::from(!b.ends_with(b"\n") && !b.is_empty())
+        });
+    let size = lines.map(|n| format!(" ({n} lines)")).unwrap_or_default();
+    format!(
+        "read-before-edit gate: `{raw_path}`{size} has not been read this session and {why}; \
+         call `read` on it (a line range is enough), then retry"
+    )
+}
+
 pub(crate) fn opt_usize(args: &Value, key: &str) -> Option<usize> {
     args.get(key)
         .and_then(Value::as_f64)
@@ -313,6 +332,32 @@ async fn create_unique_temp(target: &Path) -> std::io::Result<(PathBuf, tokio::f
             }
             Err(e) => return Err(e),
         }
+    }
+}
+
+/// A tool context whose engine carries a real (empty) registry, so the
+/// read gate is live. Tests only.
+#[cfg(test)]
+pub(crate) fn gated_ctx(dir: &Path) -> modron_core::ToolCtx {
+    use modron_core::testing::{InMemoryStore, MockProvider, StaticSelector};
+    use modron_core::{Engine, EngineConfig, SessionStore, ToolRegistry};
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    let mut providers: HashMap<String, Arc<dyn modron_core::ModelProvider>> = HashMap::new();
+    providers.insert("mock".into(), Arc::new(MockProvider::new()));
+    let store: Arc<dyn SessionStore> = Arc::new(InMemoryStore::default());
+    let engine = Engine {
+        selector: Arc::new(StaticSelector::new("mock-model", "mock")),
+        providers,
+        tools: Arc::new(ToolRegistry::new()),
+        store,
+        config: EngineConfig::default(),
+    };
+    modron_core::ToolCtx {
+        engine: Some(Arc::new(engine)),
+        sandbox: modron_core::SandboxPolicy::Off,
+        working_dir: dir.to_path_buf(),
+        session_id: None,
     }
 }
 

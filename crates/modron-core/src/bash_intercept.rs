@@ -386,6 +386,161 @@ pub fn bash_interception(command: &str, working_dir: Option<&Path>) -> Option<Re
     writes.then_some(Redirect::Write)
 }
 
+/// One file a served `cat`/`head` asks for: the path as written and an
+/// optional line limit (`head -n N`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReadRequest {
+    pub path: String,
+    pub limit: Option<u64>,
+}
+
+/// The `read` calls that stand in for a plain `cat`/`head` command, or
+/// `None` when the command is not one the `read` tool can serve exactly
+/// (`tail` shows the end of a file, `head -c` bytes): the caller then lets
+/// the command run as-is.
+pub fn read_requests(command: &str, working_dir: Option<&Path>) -> Option<Vec<ReadRequest>> {
+    if bash_interception(command, working_dir) != Some(Redirect::Read) {
+        return None;
+    }
+    let (toks, _) = lex_first_line(command.trim())?;
+    let mut words: Vec<&str> = Vec::new();
+    let mut skip_next = false;
+    for tok in &toks {
+        match tok {
+            // `2>/dev/null`, `2>&1`: the word after is a target, not a file.
+            Tok::Op(_) => skip_next = true,
+            Tok::Word(_) if skip_next => skip_next = false,
+            Tok::Word(w) => words.push(w),
+        }
+    }
+    let (&program, args) = words.split_first()?;
+    let mut limit = None;
+    let mut files = Vec::new();
+    let mut iter = args.iter().copied();
+    while let Some(arg) = iter.next() {
+        match (program, arg) {
+            ("cat", "-n") => {}
+            ("head", "-n") => limit = Some(iter.next()?.parse::<u64>().ok()?),
+            ("head", flag)
+                if flag.len() > 1
+                    && flag.starts_with('-')
+                    && flag[1..].chars().all(|c| c.is_ascii_digit()) =>
+            {
+                limit = Some(flag[1..].parse().ok()?)
+            }
+            ("cat" | "head", flag) if flag.starts_with('-') && flag != "-" => return None,
+            (_, file) => files.push(file),
+        }
+    }
+    if !matches!(program, "cat" | "head") || files.is_empty() {
+        return None;
+    }
+    Some(
+        files
+            .into_iter()
+            .map(|path| ReadRequest {
+                path: path.to_string(),
+                limit,
+            })
+            .collect(),
+    )
+}
+
+/// The `(path, content)` of the `write` call that stands in for a heredoc
+/// or `echo`/`printf >` redirect, or `None` when the shell's result could
+/// differ from a literal write (an append, an unquoted heredoc or an
+/// argument that expands, `echo -e`, `printf` formats): the caller then
+/// refuses as before.
+pub fn write_payload(command: &str, working_dir: Option<&Path>) -> Option<(String, String)> {
+    if bash_interception(command, working_dir) != Some(Redirect::Write) {
+        return None;
+    }
+    let trimmed = command.trim();
+    let (toks, rest) = lex_first_line(trimmed)?;
+    let first_line = trimmed.lines().next().unwrap_or("");
+    let mut words: Vec<&str> = Vec::new();
+    let mut target: Option<&str> = None;
+    let mut iter = toks.iter();
+    while let Some(tok) = iter.next() {
+        match tok {
+            Tok::Word(w) => words.push(w),
+            Tok::Op(op) if op == ">" => {
+                if let Some(Tok::Word(t)) = iter.next() {
+                    target.get_or_insert(t);
+                }
+            }
+            // An append cannot be a whole-file write.
+            Tok::Op(op) if op == ">>" => return None,
+            Tok::Op(_) => {
+                iter.next();
+            }
+        }
+    }
+    let program = *words.first()?;
+    let heredoc = toks
+        .iter()
+        .any(|t| matches!(t, Tok::Op(op) if op == "<<" || op == "<<-"));
+    if heredoc {
+        let at = first_line.find("<<")?;
+        let after = first_line[at + 2..].trim_start_matches('-').trim_start();
+        let raw = after.split_whitespace().next()?;
+        let quoted = raw.starts_with(['\'', '"']) || raw.starts_with('\\');
+        let strip_tabs = first_line[at..].starts_with("<<-");
+        let delim = raw.trim_matches(['\'', '"']).trim_start_matches('\\');
+        let mut body = String::new();
+        let mut closed = false;
+        let mut lines = rest.split('\n');
+        for line in lines.by_ref() {
+            let probe = if strip_tabs {
+                line.trim_start_matches('\t')
+            } else {
+                line
+            };
+            if probe == delim {
+                closed = true;
+                break;
+            }
+            body.push_str(if strip_tabs { probe } else { line });
+            body.push('\n');
+        }
+        if !closed || lines.any(|l| !l.trim().is_empty()) {
+            return None;
+        }
+        // An unquoted delimiter expands `$`, backticks and backslashes.
+        if !quoted && body.contains(['$', '`', '\\']) {
+            return None;
+        }
+        let path = match program {
+            "tee" => words
+                .iter()
+                .skip(1)
+                .find(|w| !w.starts_with('-'))
+                .copied()?,
+            _ => target?,
+        };
+        return Some((path.to_string(), body));
+    }
+    let args = &words[1..];
+    if args
+        .iter()
+        .any(|a| a.starts_with('-') || a.contains(['$', '`']))
+    {
+        return None;
+    }
+    let content = match program {
+        "echo" => format!("{}\n", args.join(" ")),
+        "printf" => {
+            let [format] = args else { return None };
+            if format.contains(['\\', '%']) {
+                return None;
+            }
+            (*format).to_string()
+        }
+        _ => return None,
+    };
+    Some((target?.to_string(), content))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -555,6 +710,68 @@ mod tests {
             "   ",
         ] {
             assert_eq!(judge(command), None, "{command:?}");
+        }
+    }
+
+    #[test]
+    fn read_requests_cover_cat_and_head_only() {
+        let wd = Some(Path::new("/work/proj"));
+        let req = |p: &str, limit| ReadRequest {
+            path: p.into(),
+            limit,
+        };
+        assert_eq!(
+            read_requests("cat a.js b.js", wd),
+            Some(vec![req("a.js", None), req("b.js", None)])
+        );
+        assert_eq!(
+            read_requests("head -n 5 a.js 2>/dev/null", wd),
+            Some(vec![req("a.js", Some(5))])
+        );
+        assert_eq!(
+            read_requests("head -20 a.js", wd),
+            Some(vec![req("a.js", Some(20))])
+        );
+        assert_eq!(read_requests("tail -n 5 a.js", wd), None);
+        assert_eq!(read_requests("head -c 5 a.js", wd), None);
+        assert_eq!(read_requests("cat a.js | wc", wd), None);
+    }
+
+    #[test]
+    fn write_payload_serves_literal_writes_only() {
+        let wd = Some(Path::new("/work/proj"));
+        assert_eq!(
+            write_payload("cat > src/a.js <<'E'\nx = 1;\ny = $2;\nE", wd),
+            Some(("src/a.js".into(), "x = 1;\ny = $2;\n".into()))
+        );
+        assert_eq!(
+            write_payload("tee a.txt <<'E'\nhi\nE", wd),
+            Some(("a.txt".into(), "hi\n".into()))
+        );
+        assert_eq!(
+            write_payload("cat <<-EOF > a.txt\n\thi\nEOF", wd),
+            Some(("a.txt".into(), "hi\n".into()))
+        );
+        assert_eq!(
+            write_payload("echo 'console.log(1)' > a.js", wd),
+            Some(("a.js".into(), "console.log(1)\n".into()))
+        );
+        assert_eq!(
+            write_payload("printf 'plain' > a.txt", wd),
+            Some(("a.txt".into(), "plain".into()))
+        );
+        // Not literal, or not a whole-file write: refused as before.
+        for command in [
+            "cat >> a.txt <<EOF\nx\nEOF",
+            "cat > a.txt <<EOF\nhome is $HOME\nEOF",
+            "cat > a.txt <<'E'\nno end",
+            "cat > a.txt <<'E'\nx\nE\nrm -rf x",
+            "echo -e 'a\\nb' > a.txt",
+            "echo \"$HOME\" > a.txt",
+            "printf 'a\\nb\\n' > a.txt",
+            "printf '%s' > a.txt",
+        ] {
+            assert_eq!(write_payload(command, wd), None, "{command}");
         }
     }
 

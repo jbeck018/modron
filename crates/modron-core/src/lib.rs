@@ -14,12 +14,14 @@ pub mod agents;
 pub mod auth;
 pub mod b64;
 pub mod bash_intercept;
+pub mod bash_preflight;
 pub mod bitmap_compact;
 pub mod budget;
 pub mod builtin_skills;
 pub mod compact;
 pub mod context;
 pub mod credential_overlay;
+pub mod delegation;
 pub mod engine;
 pub mod goal;
 pub mod handoff;
@@ -887,6 +889,15 @@ impl Default for ReviewerConfig {
     }
 }
 
+/// Auto delegation policy (see [`EngineConfig::delegation_policy`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DelegationPolicy {
+    /// Independent units at which the steer fires.
+    pub min_units: usize,
+    /// The partner agent the steer names.
+    pub agent: String,
+}
+
 /// Injected reviewer diff source (see [`EngineConfig::review_diff_source`]).
 pub type ReviewDiffSource = dyn Fn() -> Option<String> + Send + Sync;
 
@@ -951,6 +962,10 @@ pub struct EngineConfig {
     /// heredoc writes) with a pointer to `read`/`edit`/`write`
     /// ([`bash_intercept`]). `[tools] bash_interceptor = false` turns it off.
     pub bash_interceptor: bool,
+    /// `[tools] preflight = true`: static checks before a model-issued bash
+    /// command runs ([`bash_preflight`]); a command that cannot work is
+    /// refused with a one-line reason. Default `false`.
+    pub shell_preflight: bool,
     /// Verify-failure escalation (additive, `None` by default): when the
     /// finish gate exhausts its feedback rounds (`MAX_VERIFY_ROUNDS` in
     /// `engine.rs` — verification still failing), the run gets ONE extra
@@ -966,6 +981,20 @@ pub struct EngineConfig {
     /// `NeedsFix` verdict feeds its findings back for up to `max_rounds`
     /// rounds. See [`ReviewerConfig`].
     pub reviewer: Option<ReviewerConfig>,
+    /// `[review] independent`: the end-of-run review is a fresh-context
+    /// agent run (task, full diff, spec files; read-only tools and a bash
+    /// limited to test/verify commands) instead of one tool-less call, on the
+    /// reviewer model when one is set, else the lead model. It replaces the
+    /// same-context self-check. Default `false`.
+    pub review_independent: bool,
+    /// `[pair] policy = "auto"` (pair mode only): after a turn whose tool
+    /// output shows at least this many independent units (failing test files,
+    /// search-hit files), send the lead ONE steer suggesting a parallel
+    /// `delegate` batch. `None` (default) = off.
+    pub delegation_policy: Option<DelegationPolicy>,
+    /// `[review] max_rounds`: feedback rounds an independent review may ask
+    /// for (default: the reviewer's own, else 1).
+    pub review_max_rounds: Option<u32>,
     /// Test seam for the reviewer's diff (H4a). `None` (default) runs
     /// `git diff --no-color` in `working_dir`; `Some` returns the diff text
     /// (or `None` for "no diff") without touching git.
@@ -1104,8 +1133,12 @@ impl Default for EngineConfig {
             resume_skip_ranges: Vec::new(),
             self_check_on_finish: false,
             bash_interceptor: true,
+            shell_preflight: false,
             escalate_on_check_failure: None,
             reviewer: None,
+            review_independent: false,
+            delegation_policy: None,
+            review_max_rounds: None,
             review_diff_source: None,
             sandbox: SandboxPolicy::Off,
             approver: None,

@@ -232,9 +232,21 @@ impl Tool for BashTool {
                 let text = merged_output(&out, &err);
                 let body =
                     with_truncation_marker(reduce_output(text, body_budget(truncated)), truncated);
-                Ok(ToolOutcome::err(format!(
+                // What the killed command got done before the deadline.
+                let changes = match snapshot {
+                    Some(snapshot) => tokio::task::spawn_blocking(move || snapshot.changes())
+                        .await
+                        .ok()
+                        .flatten(),
+                    None => None,
+                };
+                let note = format!(
                     "{body}\ncommand timed out after {timeout_ms} ms and was killed; partial output above"
-                )))
+                );
+                Ok(ToolOutcome::err(match changes {
+                    Some(changes) => format!("{note}\n{changes}"),
+                    None => note,
+                }))
             }
         }
     }
@@ -655,6 +667,64 @@ mod tests {
         let out = run(json!({"command": "echo oops >&2"}), dir.path()).await;
         assert!(!out.is_error, "{out:?}");
         assert!(out.content.contains("oops"), "{out:?}");
+    }
+
+    #[tokio::test]
+    async fn a_command_that_edits_a_tracked_file_reports_a_per_file_diff() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let ok = std::process::Command::new("git")
+                .args(["-c", "user.email=t@example.com", "-c", "user.name=t"])
+                .args(args)
+                .current_dir(dir.path())
+                .output()
+                .unwrap()
+                .status
+                .success();
+            assert!(ok, "git {args:?}");
+        };
+        git(&["init", "-q"]);
+        std::fs::write(dir.path().join("a.txt"), "old\nkeep\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "init"]);
+
+        let out = run(
+            json!({"command": "printf 'new\\nkeep\\n' > a.txt"}),
+            dir.path(),
+        )
+        .await;
+        assert!(!out.is_error, "{out:?}");
+        assert!(
+            out.content.contains(
+                "files changed by this command:\na.txt:1 (+1 -1)\n- old\n+ new\nexit code: 0"
+            ),
+            "{out:?}"
+        );
+
+        // A command that changes nothing, and a read-only one, carry no
+        // section.
+        let quiet = run(json!({"command": "true"}), dir.path()).await;
+        assert!(!quiet.content.contains("files changed"), "{quiet:?}");
+        let ls = run(json!({"command": "ls"}), dir.path()).await;
+        assert!(!ls.content.contains("files changed"), "{ls:?}");
+    }
+
+    #[tokio::test]
+    async fn a_command_killed_at_its_deadline_still_reports_what_it_changed() {
+        let dir = tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "old\n").unwrap();
+        let out = run(
+            json!({"command": "echo new > a.txt; sleep 30", "timeout_ms": 400}),
+            dir.path(),
+        )
+        .await;
+        assert!(out.is_error, "{out:?}");
+        assert!(out.content.contains("timed out"), "{out:?}");
+        assert!(
+            out.content
+                .contains("files changed by this command:\na.txt:1 (+1 -1)\n- old\n+ new"),
+            "{out:?}"
+        );
     }
 
     #[tokio::test]

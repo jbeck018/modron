@@ -139,22 +139,46 @@ fn tools() -> Vec<ToolSpec> {
         .collect()
 }
 
-/// Which body the run sends.
+/// Which body the run sends. The bodies are `build_body`'s, with the
+/// message breakpoints reduced to what each earlier version placed.
 #[derive(Clone, Copy)]
 enum Variant {
     /// main before PR #46: breakpoints on system and tools only.
     NoMessageBreakpoint,
     /// PR #46: breakpoint on the last block of the request.
     LastBlock,
-    /// This change: breakpoint on the last block the next turn repeats.
+    /// PR #48: breakpoint on the last block the next turn repeats (one
+    /// message breakpoint).
     LastRepeatedBlock,
+    /// Now: that breakpoint plus a second on the previous user turn.
+    Rolling,
     /// Every repeated token read back: the ceiling.
     Perfect,
 }
 
-/// Sends a six-turn tool loop and returns the share of input read from
-/// cache, over all turns.
-fn run(variant: Variant, with_plan: bool) -> f64 {
+/// `(message, block)` of every message block that carries a marker.
+fn message_markers(body: &Value) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    for (m, message) in body["messages"].as_array().unwrap().iter().enumerate() {
+        for (b, block) in message["content"].as_array().unwrap().iter().enumerate() {
+            if block.get("cache_control").is_some() {
+                out.push((m, b));
+            }
+        }
+    }
+    out
+}
+
+fn unmark(body: &mut Value, at: (usize, usize)) {
+    body["messages"][at.0]["content"][at.1]
+        .as_object_mut()
+        .unwrap()
+        .remove("cache_control");
+}
+
+/// Sends a six-turn tool loop (`fan` parallel tool calls per turn) and
+/// returns the share of input read from cache, over all turns.
+fn run(variant: Variant, with_plan: bool, fan: usize) -> f64 {
     let mut cache = Cache {
         perfect: matches!(variant, Variant::Perfect),
         ..Cache::default()
@@ -188,36 +212,64 @@ fn run(variant: Variant, with_plan: bool) -> f64 {
             effort: None,
             reasoning_summary: false,
             uncached_tail: match variant {
-                Variant::LastRepeatedBlock => uncached_tail,
-                _ => 0,
+                Variant::NoMessageBreakpoint | Variant::LastBlock => 0,
+                _ => uncached_tail,
             },
         };
         let mut body = build_body(&req);
-        if let Variant::NoMessageBreakpoint = variant {
-            for message in body["messages"].as_array_mut().unwrap() {
-                for block in message["content"].as_array_mut().unwrap() {
-                    block.as_object_mut().unwrap().remove("cache_control");
-                }
+        let marked = message_markers(&body);
+        match variant {
+            Variant::NoMessageBreakpoint => marked.iter().for_each(|m| unmark(&mut body, *m)),
+            // The newest marker is the last repeated block (the last block
+            // of the request when nothing is request-only).
+            Variant::LastRepeatedBlock => {
+                marked[..marked.len().saturating_sub(1)]
+                    .iter()
+                    .for_each(|m| unmark(&mut body, *m));
             }
+            Variant::LastBlock => {
+                marked.iter().for_each(|m| unmark(&mut body, *m));
+                let last = body["messages"].as_array().unwrap().len() - 1;
+                let block = body["messages"][last]["content"].as_array().unwrap().len() - 1;
+                body["messages"][last]["content"][block]["cache_control"] =
+                    json!({"type": "ephemeral"});
+            }
+            Variant::Rolling | Variant::Perfect => {}
         }
         let read = cache.send(&body);
         input += read.input;
         cached += read.cached;
 
-        // The model calls one tool; its result joins the transcript.
-        let id = format!("toolu_{turn}");
+        // The model calls `fan` tools at once; their results join the
+        // transcript (and merge into one user message on the wire).
+        let tag = |i: usize| {
+            if fan == 1 {
+                String::new()
+            } else {
+                format!("_{i}")
+            }
+        };
+        let ids: Vec<String> = (0..fan)
+            .map(|i| format!("toolu_{turn}{}", tag(i)))
+            .collect();
         transcript.push(Message {
-            tool_calls: vec![ToolCall {
-                id: id.clone(),
-                name: "read".into(),
-                arguments: json!({"path": format!("src/file{turn}.js")}),
-            }],
+            tool_calls: ids
+                .iter()
+                .enumerate()
+                .map(|(i, id)| ToolCall {
+                    id: id.clone(),
+                    name: "read".into(),
+                    arguments: json!({"path": format!("src/file{turn}{}.js", tag(i))}),
+                })
+                .collect(),
             ..Message::assistant(words(30, "thought"))
         });
-        transcript.push(Message::tool_result(
-            id,
-            &ToolOutcome::ok(words(1_200, &format!("out{turn}_"))),
-        ));
+        for (i, id) in ids.into_iter().enumerate() {
+            transcript.push(Message::tool_result(
+                id,
+                &ToolOutcome::ok(words(1_200 / fan, &format!("out{turn}{}_", tag(i)))),
+            ));
+        }
     }
     cached as f64 / input as f64
 }
@@ -227,31 +279,32 @@ fn the_conversation_is_read_from_cache_with_or_without_a_plan() {
     let rows = [
         ("main (system + tools only)", Variant::NoMessageBreakpoint),
         ("PR #46 (last block)", Variant::LastBlock),
-        (
-            "this change (last repeated block)",
-            Variant::LastRepeatedBlock,
-        ),
+        ("PR #48 (last repeated block)", Variant::LastRepeatedBlock),
+        ("now (+ previous user turn)", Variant::Rolling),
         ("ceiling (every repeated token)", Variant::Perfect),
     ];
     println!(
-        "{:<36} {:>10} {:>10}",
-        "breakpoints", "no plan", "with plan"
+        "{:<36} {:>10} {:>10} {:>10}",
+        "breakpoints", "no plan", "with plan", "12 at once"
     );
     let mut results = Vec::new();
     for (name, variant) in rows {
-        let plain = run(variant, false);
-        let planned = run(variant, true);
+        let plain = run(variant, false, 1);
+        let planned = run(variant, true, 1);
+        let wide = run(variant, true, 12);
         println!(
-            "{name:<36} {:>9.0}% {:>9.0}%",
+            "{name:<36} {:>9.0}% {:>9.0}% {:>9.0}%",
             plain * 100.0,
-            planned * 100.0
+            planned * 100.0,
+            wide * 100.0
         );
-        results.push((plain, planned));
+        results.push((plain, planned, wide));
     }
-    let (main_plain, main_plan) = results[0];
-    let (pr46_plain, pr46_plan) = results[1];
-    let (new_plain, new_plan) = results[2];
-    let (best_plain, best_plan) = results[3];
+    let (main_plain, main_plan, _) = results[0];
+    let (pr46_plain, pr46_plan, _) = results[1];
+    let (pr48_plain, pr48_plan, pr48_wide) = results[2];
+    let (new_plain, new_plan, new_wide) = results[3];
+    let (best_plain, best_plan, best_wide) = results[4];
 
     // Without a message breakpoint only the prompt and tools are cached.
     assert!(main_plain < 0.6 && main_plan < 0.6, "{results:?}");
@@ -262,9 +315,18 @@ fn the_conversation_is_read_from_cache_with_or_without_a_plan() {
     // the prompt is ever read back.
     assert!((pr46_plan - main_plan).abs() < 0.01, "{results:?}");
     // Keeping the breakpoint before the plan message reads the
-    // conversation back in both cases.
-    assert_eq!(new_plain, pr46_plain);
-    assert!((new_plan - best_plan).abs() < 0.01, "{results:?}");
+    // conversation back in both cases (PR #48), and the second breakpoint
+    // does not cost that anything.
+    assert_eq!(pr48_plain, pr46_plain);
+    assert!((pr48_plan - best_plan).abs() < 0.01, "{results:?}");
+    assert!((new_plain - pr48_plain).abs() < 1e-9, "{results:?}");
+    assert!((new_plan - pr48_plan).abs() < 1e-9, "{results:?}");
+    // A turn of 12 parallel calls is 25 blocks past the last breakpoint:
+    // beyond the 20-block lookback, the one breakpoint falls back to the
+    // prompt alone. The previous-user-turn breakpoint still sits within
+    // reach of an entry and reads the conversation back.
+    assert!(pr48_wide < 0.6, "{results:?}");
+    assert!((new_wide - best_wide).abs() < 0.01, "{results:?}");
 }
 
 #[test]
@@ -301,7 +363,11 @@ fn the_breakpoint_sits_on_the_last_repeated_block() {
     assert_eq!(last[0]["type"], "tool_result");
     assert_eq!(last[0]["cache_control"]["type"], "ephemeral");
     assert!(last[1].get("cache_control").is_none());
-    assert_eq!(body.to_string().matches("cache_control").count(), 2);
+    // The second rolling breakpoint is the previous user turn (the task);
+    // the plan message carries none.
+    assert_eq!(message_markers(&body), vec![(0, 0), (2, 0)]);
+    // Plus the system block's.
+    assert_eq!(body.to_string().matches("cache_control").count(), 3);
 }
 
 #[test]

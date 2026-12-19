@@ -114,7 +114,8 @@ fn narrow_tools(asked: Option<Vec<String>>, allowed: Option<Vec<String>>) -> Opt
 
 /// Most children one batch call may name.
 const MAX_BATCH_TASKS: usize = 8;
-/// Children of one batch that run at the same time; the rest wait.
+/// Children of one batch that run at the same time; the rest wait
+/// (`[pair] max_parallel` raises or lowers it for pair mode's tool).
 const MAX_PARALLEL_CHILDREN: usize = 4;
 /// Room for a batch's combined result (each brief gets an equal share).
 const MAX_BATCH_BYTES: usize = 24 * 1024;
@@ -137,6 +138,7 @@ fn prepare_job(
     item: &serde_json::Value,
     shared_context: Option<&str>,
     lead_context: Option<&str>,
+    default_agent: Option<&str>,
 ) -> Result<Job, String> {
     let task = item
         .get("task")
@@ -144,12 +146,9 @@ fn prepare_job(
         .map(str::trim)
         .filter(|t| !t.is_empty())
         .ok_or_else(|| "missing `task`".to_string())?;
-    let named = item
-        .get("agent")
-        .or_else(|| item.get("persona"))
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|n| !n.is_empty());
+    // An explicitly named agent always wins; the tool's default agent (pair
+    // mode's partner) only fills in when the call names none.
+    let named = named_agent(item).or(default_agent);
     let personas = &engine.config.personas;
     let nested = engine.config.subagent_depth > 0;
     // No agent named: the `general` agent when it is defined (its budget),
@@ -237,12 +236,11 @@ async fn lead_context_for(
     items: Option<&serde_json::Value>,
     args: &serde_json::Value,
     seen: usize,
+    default_agent: Option<&str>,
 ) -> Option<(String, usize)> {
     let wants_full = |item: &serde_json::Value| {
-        item.get("agent")
-            .or_else(|| item.get("persona"))
-            .and_then(|v| v.as_str())
-            .map(str::trim)
+        named_agent(item)
+            .or(default_agent)
             .and_then(|name| engine.config.personas.get(name))
             .and_then(|p| p.full_context)
             == Some(true)
@@ -273,9 +271,10 @@ fn named_agent(item: &serde_json::Value) -> Option<&str> {
 }
 
 /// Runs a batch: every item is checked first (one bad item fails the call
-/// before any child starts), then up to [`MAX_PARALLEL_CHILDREN`] run at
-/// once. The result lists each child in order, with its own outcome; the
+/// before any child starts), then up to `parallel` run at
+/// once ([`MAX_PARALLEL_CHILDREN`] unless pair mode sets `max_parallel`). The result lists each child in order, with its own outcome; the
 /// call is an error only when every child failed.
+#[allow(clippy::too_many_arguments)]
 async fn run_batch(
     engine: &std::sync::Arc<modron_core::Engine>,
     ctx: &ToolCtx,
@@ -284,6 +283,8 @@ async fn run_batch(
     lead_context: Option<&str>,
     schema: Option<&serde_json::Value>,
     args: &serde_json::Value,
+    default_agent: Option<&str>,
+    parallel: usize,
 ) -> ToolOutcome {
     let Some(items) = items.as_array() else {
         return tool_err(NAME, "`tasks` must be an array of objects", MAX_BYTES);
@@ -319,7 +320,7 @@ async fn run_batch(
                 MAX_BYTES,
             );
         }
-        match prepare_job(engine, item, shared_context, lead_context) {
+        match prepare_job(engine, item, shared_context, lead_context, default_agent) {
             Ok(mut job) => {
                 if let Some(schema) = schema {
                     job.task.push_str(&subagent_output::schema_prompt(schema));
@@ -333,7 +334,7 @@ async fn run_batch(
     }
 
     let owner = modron_core::subagent::ChildOwner::for_session(ctx.session_id);
-    let slots = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_PARALLEL_CHILDREN));
+    let slots = std::sync::Arc::new(tokio::sync::Semaphore::new(parallel));
     // A JoinSet aborts its children when dropped, so a cancelled turn stops
     // the whole batch.
     let mut set = tokio::task::JoinSet::new();
@@ -384,9 +385,11 @@ async fn run_batch(
     let mut spend_usd = 0.0;
     let mut model_tokens: std::collections::BTreeMap<String, u64> = Default::default();
     let mut ok = 0usize;
+    let mut not_done: Vec<usize> = Vec::new();
     let mut sections = Vec::with_capacity(labels.len());
     for (index, (label, report)) in labels.iter().zip(reports).enumerate() {
         let n = index + 1;
+        let done_before = ok;
         let section = match report {
             Some((Ok(report), typed)) => {
                 add_usage(&mut usage, &report.usage);
@@ -428,6 +431,9 @@ async fn run_batch(
             }
             None => format!("### {n}. {label} (failed)\nthe subagent ended without a result"),
         };
+        if ok == done_before {
+            not_done.push(n);
+        }
         sections.push(section);
     }
     let total = labels.len();
@@ -435,7 +441,12 @@ async fn run_batch(
     let head = if failed == 0 {
         format!("{total} subagents finished.")
     } else {
-        format!("{total} subagents finished: {ok} done, {failed} did not.")
+        let numbers: Vec<String> = not_done.iter().map(|n| n.to_string()).collect();
+        format!(
+            "{total} subagents finished: {ok} done, {failed} did not. \
+             Not done: item {}. Rerun only those in a new `tasks` call.",
+            numbers.join(", ")
+        )
     };
     ToolOutcome {
         content: reduce_output(
@@ -503,45 +514,113 @@ async fn finish_typed(
     }
 }
 
-pub struct DelegateTool;
+/// The `delegate` tool. See [`DelegateTool::with_default_agent`] for pair mode.
+#[derive(Default)]
+pub struct DelegateTool {
+    /// Pair mode: the agent a call runs when it names none, and the model
+    /// behind it. `None` outside pair mode (the `general` agent or the plain
+    /// child stays the default).
+    partner: Option<PartnerRoute>,
+    /// Children of one batch that run at once; `None` = the default (4).
+    max_parallel: Option<usize>,
+}
 
-impl Default for DelegateTool {
-    fn default() -> Self {
-        Self
+/// The default agent of a pair-mode `delegate` and the model it runs on.
+#[derive(Debug, Clone)]
+struct PartnerRoute {
+    agent: String,
+    model: String,
+}
+
+impl DelegateTool {
+    /// A `delegate` whose calls go to `agent` (running on `model`) unless
+    /// they name another agent. Pair mode's way to make the cheap partner
+    /// the default instead of the lead's own model.
+    pub fn with_default_agent(agent: impl Into<String>, model: impl Into<String>) -> Self {
+        Self {
+            partner: Some(PartnerRoute {
+                agent: agent.into(),
+                model: model.into(),
+            }),
+            max_parallel: None,
+        }
+    }
+
+    /// Sets how many children of one batch run at once (1 to 8; the rest
+    /// wait their turn). Without it the cap is 4.
+    pub fn with_max_parallel(mut self, n: usize) -> Self {
+        self.max_parallel = Some(n.clamp(1, MAX_BATCH_TASKS));
+        self
+    }
+
+    fn parallel(&self) -> usize {
+        self.max_parallel.unwrap_or(MAX_PARALLEL_CHILDREN)
+    }
+
+    /// The default agent for this call: the partner, at the session's own
+    /// level only (a subagent's children pick from the agents it may
+    /// spawn) and only while that agent is defined.
+    fn default_agent<'a>(&'a self, engine: &modron_core::Engine) -> Option<&'a str> {
+        self.partner
+            .as_ref()
+            .filter(|_| engine.config.subagent_depth == 0)
+            .map(|p| p.agent.as_str())
+            .filter(|agent| engine.config.personas.contains_key(*agent))
     }
 }
 
 #[async_trait::async_trait]
 impl Tool for DelegateTool {
     fn spec(&self) -> ToolSpec {
+        let default_note = match &self.partner {
+            Some(p) => format!(
+                "Agent to run (see Subagents in the system prompt). Default: {} ({}, cheaper than you).",
+                p.agent, p.model
+            ),
+            None => "Agent to run (see Subagents in the system prompt). Default: general.".to_string(),
+        };
         ToolSpec {
             name: NAME.to_string(),
-            description: "Spawn a subagent in an isolated context to run a subtask end-to-end \
-                          (its own budget and session; results come back as a summary). \
-                          Pick an agent by name (see Subagents in the system prompt) and give \
-                          a short description. For several independent subtasks, pass \
-                          `tasks` (with shared `context`) to run them in parallel. Use for self-contained subtasks; the parent context only \
-                          sees the result."
-                .to_string(),
+            description: match &self.partner {
+                Some(p) => format!(
+                    "Spawn a subagent in an isolated context to run a subtask end-to-end \
+                     (its own budget and session; results come back as a summary). \
+                     With no `agent`, the subagent is `{agent}`, your cheaper partner ({model}); \
+                     name another `agent` (see Subagents in the system prompt) for work that needs your own model. \
+                     Independent parts go in ONE `tasks` call, one item per part (they run in parallel, up to {par} at once), \
+                     each with a self-contained brief; use a single `task` only for work that is sequential. \
+                     The parent context only sees the result.",
+                    agent = p.agent,
+                    model = p.model,
+                    par = self.parallel()
+                ),
+                None => "Spawn a subagent in an isolated context to run a subtask end-to-end \
+                         (its own budget and session; results come back as a summary). \
+                         Pick an agent by name (see Subagents in the system prompt) and give \
+                         a short description. For several independent subtasks, pass \
+                         `tasks` (with shared `context`) to run them in parallel. Use for self-contained subtasks; the parent context only \
+                         sees the result."
+                    .to_string(),
+            },
             parameters: serde_json::json!({
                 "type": "object",
                 "properties": {
                     "description": {"type": "string", "description": "A 3-6 word label for the subagent, shown to the user (e.g. \"Audit rate limiter\")."},
                     "task": {"type": "string", "description": "The subtask to run. Use this or `tasks`."},
-                    "agent": {"type": "string", "description": "Agent to run (see Subagents in the system prompt). Default: general."},
+                    "agent": {"type": "string", "description": default_note},
                     "persona": {"type": "string", "description": "Older name for `agent`."},
                     "tools": {"type": "array", "items": {"type": "string"}, "description": "Optional tool allow-list for the subagent."},
                     "budget_tokens": {"type": "integer", "description": "Max tokens (default: the agent's budget, else 100000; max 200000)."},
                     "context": {"type": "string", "description": "Background every subagent of this call gets before its task (files, decisions, constraints)."},
                     "tasks": {
                         "type": "array",
-                        "description": "Run several subagents at once (up to 8, 4 at a time) and get one combined result. Each item takes task, description, agent, tools and budget_tokens.",
+                        "description": format!("Run several subagents at once (up to {MAX_BATCH_TASKS}, {} at a time) and get one combined result. Each item takes task, description, agent, tools and budget_tokens.", self.parallel()),
                         "items": {
                             "type": "object",
                             "properties": {
                                 "task": {"type": "string"},
                                 "description": {"type": "string"},
-                                "agent": {"type": "string"},
+                                "agent": {"type": "string", "description": default_note},
                                 "tools": {"type": "array", "items": {"type": "string"}},
                                 "budget_tokens": {"type": "integer"}
                             },
@@ -616,6 +695,7 @@ impl Tool for DelegateTool {
                 ));
             }
         }
+        let default_agent = self.default_agent(engine);
         let shared_context = args
             .get("context")
             .and_then(|v| v.as_str())
@@ -634,7 +714,8 @@ impl Tool for DelegateTool {
             }
             // A batch runs its children side by side, so a persistent agent
             // starts fresh here; its kept session is for single hand-offs.
-            let lead_context = lead_context_for(engine, ctx, Some(items), &args, 0).await;
+            let lead_context =
+                lead_context_for(engine, ctx, Some(items), &args, 0, default_agent).await;
             return Ok(run_batch(
                 engine,
                 ctx,
@@ -643,6 +724,8 @@ impl Tool for DelegateTool {
                 lead_context.as_ref().map(|(text, _)| text.as_str()),
                 schema,
                 &args,
+                default_agent,
+                self.parallel(),
             )
             .await);
         }
@@ -651,6 +734,7 @@ impl Tool for DelegateTool {
         // from the last hand-off of this lead session, in the foreground
         // and in the lead's own working tree only.
         let keep = named_agent(&args)
+            .or(default_agent)
             .filter(|name| {
                 engine.config.personas.get(*name).and_then(|p| p.persistent) == Some(true)
             })
@@ -675,6 +759,7 @@ impl Tool for DelegateTool {
             None,
             &args,
             earlier.map_or(0, |(_, seen)| seen),
+            default_agent,
         )
         .await;
         let lead_seen = lead_context
@@ -687,6 +772,7 @@ impl Tool for DelegateTool {
             &args,
             shared_context,
             lead_context.as_ref().map(|(text, _)| text.as_str()),
+            default_agent,
         ) {
             Ok(job) => job,
             Err(message) => return Ok(tool_err(NAME, message, MAX_BYTES)),
@@ -981,7 +1067,7 @@ mod tests {
 
     #[tokio::test]
     async fn without_an_engine_it_errors_honestly() {
-        let outcome = DelegateTool
+        let outcome = DelegateTool::default()
             .execute(serde_json::json!({"task": "x"}), &ToolCtx::new("."))
             .await
             .unwrap();
@@ -1023,7 +1109,7 @@ mod tests {
                 ..modron_core::EngineConfig::default()
             },
         };
-        let outcome = DelegateTool
+        let outcome = DelegateTool::default()
             .execute(
                 serde_json::json!({"task": "x", "persona": "nope"}),
                 &ToolCtx {
@@ -1101,7 +1187,7 @@ mod phase5i_tests {
         let mut providers: HashMap<String, Arc<dyn modron_core::ModelProvider>> = HashMap::new();
         providers.insert("mock".into(), provider.clone());
         let mut registry = modron_core::ToolRegistry::new();
-        registry.register(Arc::new(DelegateTool));
+        registry.register(Arc::new(DelegateTool::default()));
         let mut personas = std::collections::BTreeMap::new();
         personas.insert(
             "lead".to_string(),
@@ -1125,7 +1211,7 @@ mod phase5i_tests {
                 ..modron_core::EngineConfig::default()
             },
         });
-        let outcome = DelegateTool
+        let outcome = DelegateTool::default()
             .execute(
                 serde_json::json!({"agent": "lead", "task": "map the callers"}),
                 &ctx_with(&engine, dir.path()),
@@ -1168,7 +1254,7 @@ mod phase5i_tests {
         };
         let run = |engine: Arc<modron_core::Engine>, args: serde_json::Value| {
             let ctx = ctx_with(&engine, dir.path());
-            async move { DelegateTool.execute(args, &ctx).await.unwrap() }
+            async move { DelegateTool::default().execute(args, &ctx).await.unwrap() }
         };
         let no_agent = run(engine_at(1), serde_json::json!({"task": "x"})).await;
         assert!(no_agent.is_error);
@@ -1231,14 +1317,14 @@ mod phase5i_tests {
             },
         });
         let ctx = ctx_with(&engine, dir.path());
-        DelegateTool
+        DelegateTool::default()
             .execute(
                 serde_json::json!({"task": "fix it", "persona": "builder", "description": "Fix the rate limiter"}),
                 &ctx,
             )
             .await
             .unwrap();
-        DelegateTool
+        DelegateTool::default()
             .execute(
                 serde_json::json!({"task": "Count the callers of foo"}),
                 &ctx,
@@ -1295,7 +1381,7 @@ mod phase5i_tests {
         let mut ctx = ctx_with(&engine, dir.path());
         ctx.session_id = Some(session);
         for agent in ["partner", "helper"] {
-            let out = DelegateTool
+            let out = DelegateTool::default()
                 .execute(
                     serde_json::json!({"task": "Fix parser.rs", "agent": agent}),
                     &ctx,
@@ -1362,7 +1448,7 @@ mod phase5i_tests {
         let mut ctx = ctx_with(&engine, dir.path());
         ctx.session_id = Some(lead);
         let call = |text: &str| serde_json::json!({"task": text, "agent": "partner"});
-        let out = DelegateTool
+        let out = DelegateTool::default()
             .execute(call("Fix parser.rs"), &ctx)
             .await
             .unwrap();
@@ -1371,7 +1457,7 @@ mod phase5i_tests {
             .append(lead, &task("Also handle empty input"))
             .await
             .unwrap();
-        let out = DelegateTool
+        let out = DelegateTool::default()
             .execute(call("Handle empty input"), &ctx)
             .await
             .unwrap();
@@ -1414,7 +1500,7 @@ mod phase5i_tests {
             config: modron_core::EngineConfig::default(),
         });
         let ctx = ctx_with(&engine, dir.path());
-        let out = DelegateTool
+        let out = DelegateTool::default()
             .execute(
                 serde_json::json!({
                     "context": "The repo is a Rust workspace.",
@@ -1459,6 +1545,51 @@ mod phase5i_tests {
 
     /// One bad item fails the whole call before any child starts, and the
     /// batch refuses the single-task options.
+    /// One failed item is named in the header, so the lead can rerun just
+    /// that item; the finished items keep their short reports.
+    #[tokio::test]
+    async fn a_batch_names_the_items_that_did_not_finish() {
+        let dir = tempfile::tempdir().unwrap();
+        // Three items; the script has two replies, so one child fails.
+        let mock = Arc::new(MockProvider::new().then_text("ok one").then_text("ok two"));
+        let mut providers: HashMap<String, Arc<dyn modron_core::ModelProvider>> = HashMap::new();
+        providers.insert("mock".into(), mock);
+        let engine = Arc::new(modron_core::Engine {
+            selector: Arc::new(StaticSelector::new("mock-model", "mock")),
+            providers,
+            tools: Arc::new(modron_core::ToolRegistry::new()),
+            store: Arc::new(InMemoryStore::default()),
+            config: modron_core::EngineConfig::default(),
+        });
+        let ctx = ctx_with(&engine, dir.path());
+        let out = DelegateTool::default()
+            .with_max_parallel(1)
+            .execute(
+                serde_json::json!({"tasks": [
+                    {"task": "a", "description": "A"},
+                    {"task": "b", "description": "B"},
+                    {"task": "c", "description": "C"}
+                ]}),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!out.is_error, "{}", out.content);
+        let head = out.content.lines().next().unwrap();
+        assert!(
+            head.starts_with("3 subagents finished: 2 done, 1 did not. Not done: item 3."),
+            "{head}"
+        );
+        assert!(head.contains("Rerun only those"), "{head}");
+        assert!(out.content.contains("### 3. "), "{}", out.content);
+        assert!(out.content.contains("(failed)"), "{}", out.content);
+        assert!(
+            out.content.contains("### 1. delegate \u{b7} A (done"),
+            "{}",
+            out.content
+        );
+    }
+
     #[tokio::test]
     async fn a_batch_checks_every_item_before_starting() {
         let dir = tempfile::tempdir().unwrap();
@@ -1493,7 +1624,7 @@ mod phase5i_tests {
             ),
             (serde_json::json!({}), "missing `task`"),
         ] {
-            let out = DelegateTool.execute(args, &ctx).await.unwrap();
+            let out = DelegateTool::default().execute(args, &ctx).await.unwrap();
             assert!(
                 out.is_error && out.content.contains(expect),
                 "{}",
@@ -1503,7 +1634,7 @@ mod phase5i_tests {
         let many: Vec<serde_json::Value> = (0..9)
             .map(|i| serde_json::json!({"task": format!("t{i}")}))
             .collect();
-        let out = DelegateTool
+        let out = DelegateTool::default()
             .execute(serde_json::json!({"tasks": many}), &ctx)
             .await
             .unwrap();
@@ -1543,7 +1674,7 @@ mod phase5i_tests {
         let mock =
             Arc::new(MockProvider::new().then_text("Counted.\n```json\n{\"count\": 3}\n```"));
         let engine = mock_engine(&mock);
-        let out = DelegateTool
+        let out = DelegateTool::default()
             .execute(
                 serde_json::json!({"task": "count the crates", "output_schema": count_schema()}),
                 &ctx_with(&engine, dir.path()),
@@ -1574,7 +1705,10 @@ mod phase5i_tests {
         let engine = mock_engine(&mock);
         let ctx = ctx_with(&engine, dir.path());
         let args = serde_json::json!({"task": "count", "output_schema": count_schema()});
-        let out = DelegateTool.execute(args.clone(), &ctx).await.unwrap();
+        let out = DelegateTool::default()
+            .execute(args.clone(), &ctx)
+            .await
+            .unwrap();
         assert!(!out.is_error, "{}", out.content);
         assert!(out.content.contains("\"count\": 3"), "{}", out.content);
         let requests = mock.requests();
@@ -1590,7 +1724,7 @@ mod phase5i_tests {
                 .then_text("still not right"),
         );
         let engine = mock_engine(&mock);
-        let out = DelegateTool
+        let out = DelegateTool::default()
             .execute(args, &ctx_with(&engine, dir.path()))
             .await
             .unwrap();
@@ -1611,7 +1745,7 @@ mod phase5i_tests {
         let mock = Arc::new(MockProvider::new());
         let engine = mock_engine(&mock);
         let ctx = ctx_with(&engine, dir.path());
-        let out = DelegateTool
+        let out = DelegateTool::default()
             .execute(
                 serde_json::json!({"task": "a", "background": true, "output_schema": count_schema()}),
                 &ctx,
@@ -1623,7 +1757,7 @@ mod phase5i_tests {
             "{}",
             out.content
         );
-        let out = DelegateTool
+        let out = DelegateTool::default()
             .execute(
                 serde_json::json!({"task": "a", "output_schema": {"description": "x".repeat(9000)}}),
                 &ctx,
@@ -1645,7 +1779,7 @@ mod phase5i_tests {
         // An empty script: every child's first turn errors.
         let engine = engine_with(MockProvider::new(), None);
         let ctx = ctx_with(&engine, dir.path());
-        let out = DelegateTool
+        let out = DelegateTool::default()
             .execute(
                 serde_json::json!({"tasks": [{"task": "a"}, {"task": "b"}]}),
                 &ctx,
@@ -1671,7 +1805,7 @@ mod phase5i_tests {
         );
         let ctx = ctx_with(&engine, dir.path());
 
-        let started = DelegateTool
+        let started = DelegateTool::default()
             .execute(
                 serde_json::json!({"task": "work", "background": true}),
                 &ctx,
@@ -1732,7 +1866,7 @@ mod phase5i_tests {
                 handle,
             });
         }
-        let refused = DelegateTool
+        let refused = DelegateTool::default()
             .execute(serde_json::json!({"task": "x", "background": true}), &ctx)
             .await
             .unwrap();
@@ -1762,7 +1896,7 @@ mod phase5i_tests {
         );
 
         // With slots free again, a new background delegate is accepted.
-        let started = DelegateTool
+        let started = DelegateTool::default()
             .execute(serde_json::json!({"task": "x", "background": true}), &ctx)
             .await
             .unwrap();
@@ -1867,7 +2001,7 @@ mod phase5i_tests {
                 session_id: Some(session),
             };
             tokio::spawn(async move {
-                DelegateTool
+                DelegateTool::default()
                     .execute(serde_json::json!({"task": "find it"}), &ctx)
                     .await
             })
@@ -1900,7 +2034,7 @@ mod phase5i_tests {
             engine: Some(Arc::clone(&engine)),
             session_id: Some(session),
         };
-        let started = DelegateTool
+        let started = DelegateTool::default()
             .execute(
                 serde_json::json!({"task": "work", "background": true}),
                 &ctx,
@@ -1985,7 +2119,7 @@ mod phase5i_tests {
 
         let engine = engine_with(MockProvider::new().then_text("isolated work done"), None);
         let ctx = ctx_with(&engine, dir.path());
-        let outcome = DelegateTool
+        let outcome = DelegateTool::default()
             .execute(
                 serde_json::json!({"task": "mutate freely", "isolate": true}),
                 &ctx,
@@ -2007,12 +2141,372 @@ mod phase5i_tests {
         let dir = tempfile::tempdir().unwrap(); // not a git repo
         let engine = engine_with(MockProvider::new(), None);
         let ctx = ctx_with(&engine, dir.path());
-        let outcome = DelegateTool
+        let outcome = DelegateTool::default()
             .execute(serde_json::json!({"task": "x", "isolate": true}), &ctx)
             .await
             .unwrap();
         assert!(outcome.is_error);
         assert!(outcome.content.contains("worktree isolation failed"));
+    }
+
+    /// An engine for the pair-mode routing tests: a `partner` agent forced
+    /// to `cheap-model` and a `reviewer` agent on the session's model; every
+    /// child's row label lands in `labels`.
+    fn pair_engine(
+        replies: usize,
+    ) -> (
+        Arc<modron_core::Engine>,
+        Arc<MockProvider>,
+        Arc<std::sync::Mutex<Vec<String>>>,
+    ) {
+        let mock = Arc::new((0..replies).fold(MockProvider::new(), |m, _| m.then_text("report")));
+        let mut providers: HashMap<String, Arc<dyn modron_core::ModelProvider>> = HashMap::new();
+        providers.insert("mock".into(), mock.clone());
+        let mut personas = std::collections::BTreeMap::new();
+        personas.insert(
+            "partner".to_string(),
+            modron_core::PersonaSpec {
+                model: Some("cheap-model".into()),
+                provider: Some("mock".into()),
+                ..Default::default()
+            },
+        );
+        personas.insert("reviewer".to_string(), modron_core::PersonaSpec::default());
+        let labels: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+        let seen = Arc::clone(&labels);
+        let sink: Arc<dyn Fn(modron_core::ToolActivity) + Send + Sync> =
+            Arc::new(move |activity| {
+                if let modron_core::ToolActivity::SubagentStarted { label, .. } = activity {
+                    seen.lock().unwrap().push(label);
+                }
+            });
+        let engine = Arc::new(modron_core::Engine {
+            selector: Arc::new(StaticSelector::new("lead-model", "mock")),
+            providers,
+            tools: Arc::new(modron_core::ToolRegistry::new()),
+            store: Arc::new(InMemoryStore::default()),
+            config: modron_core::EngineConfig {
+                personas,
+                on_tool_event: Some(sink),
+                ..modron_core::EngineConfig::default()
+            },
+        });
+        (engine, mock, labels)
+    }
+
+    fn pair_tool() -> DelegateTool {
+        DelegateTool::with_default_agent("partner", "cheap-model")
+    }
+
+    /// Pair mode: a call that names no agent runs the partner, on the
+    /// partner's model, and the spend is booked to that model.
+    #[tokio::test]
+    async fn pair_mode_sends_an_unnamed_delegate_to_the_partner() {
+        let dir = tempfile::tempdir().unwrap();
+        let (engine, _mock, labels) = pair_engine(1);
+        let ctx = ctx_with(&engine, dir.path());
+        let out = pair_tool()
+            .execute(
+                serde_json::json!({"task": "Count the callers", "description": "Count callers"}),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!out.is_error, "{}", out.content);
+        assert_eq!(
+            *labels.lock().unwrap(),
+            vec!["partner \u{b7} Count callers".to_string()]
+        );
+        let meta = out.meta.expect("spend meta");
+        assert_eq!(meta["delegated_model"], "cheap-model");
+    }
+
+    /// An agent the call names still wins over the pair default.
+    #[tokio::test]
+    async fn pair_mode_keeps_an_explicitly_named_agent() {
+        let dir = tempfile::tempdir().unwrap();
+        let (engine, _mock, labels) = pair_engine(2);
+        let ctx = ctx_with(&engine, dir.path());
+        for key in ["agent", "persona"] {
+            let out = pair_tool()
+                .execute(
+                    serde_json::json!({"task": "Review it", "description": "Review", key: "reviewer"}),
+                    &ctx,
+                )
+                .await
+                .unwrap();
+            assert!(!out.is_error, "{}", out.content);
+            assert_eq!(out.meta.unwrap()["delegated_model"], "lead-model");
+        }
+        assert_eq!(
+            *labels.lock().unwrap(),
+            vec![
+                "reviewer \u{b7} Review".to_string(),
+                "reviewer \u{b7} Review".to_string()
+            ]
+        );
+    }
+
+    /// Outside pair mode nothing changes: no agent named means the plain
+    /// child on the session's model, even when a `partner` agent exists.
+    #[tokio::test]
+    async fn without_pair_mode_an_unnamed_delegate_stays_the_plain_child() {
+        let dir = tempfile::tempdir().unwrap();
+        let (engine, _mock, labels) = pair_engine(1);
+        let ctx = ctx_with(&engine, dir.path());
+        let out = DelegateTool::default()
+            .execute(
+                serde_json::json!({"task": "Count the callers", "description": "Count callers"}),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!out.is_error, "{}", out.content);
+        assert_eq!(
+            *labels.lock().unwrap(),
+            vec!["delegate \u{b7} Count callers".to_string()]
+        );
+        assert_eq!(out.meta.unwrap()["delegated_model"], "lead-model");
+    }
+
+    /// Batch items that name no agent go to the partner; a named item keeps
+    /// its own agent.
+    #[tokio::test]
+    async fn pair_mode_routes_unnamed_batch_items_to_the_partner() {
+        let dir = tempfile::tempdir().unwrap();
+        let (engine, _mock, _labels) = pair_engine(3);
+        let ctx = ctx_with(&engine, dir.path());
+        let out = pair_tool()
+            .execute(
+                serde_json::json!({"tasks": [
+                    {"task": "Read the README", "description": "Read README"},
+                    {"task": "Review it", "description": "Review", "agent": "reviewer"},
+                    {"task": "Count crates", "description": "Count crates"}
+                ]}),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!out.is_error, "{}", out.content);
+        for heading in [
+            "### 1. partner \u{b7} Read README (done",
+            "### 2. reviewer \u{b7} Review (done",
+            "### 3. partner \u{b7} Count crates (done",
+        ] {
+            assert!(out.content.contains(heading), "{heading}: {}", out.content);
+        }
+    }
+
+    /// A provider whose turns all wait until `want` of them are in flight at
+    /// once; it fails the turn when they never meet. Records the peak.
+    struct MeetingProvider {
+        want: usize,
+        inflight: std::sync::atomic::AtomicUsize,
+        peak: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl modron_core::ModelProvider for MeetingProvider {
+        fn id(&self) -> &str {
+            "mock"
+        }
+        async fn turn(
+            &self,
+            _req: Arc<modron_core::TurnRequest>,
+        ) -> modron_core::Result<modron_core::TurnResponse> {
+            use std::sync::atomic::Ordering::SeqCst;
+            let now = self.inflight.fetch_add(1, SeqCst) + 1;
+            self.peak.fetch_max(now, SeqCst);
+            let met = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+                while self.peak.load(SeqCst) < self.want {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            })
+            .await;
+            self.inflight.fetch_sub(1, SeqCst);
+            if met.is_err() {
+                return Err(modron_core::Error::Provider {
+                    provider: "mock".into(),
+                    message: format!("only {} turns ran at once", self.peak.load(SeqCst)),
+                });
+            }
+            Ok(modron_core::TurnResponse {
+                text: "report".into(),
+                tool_calls: vec![],
+                usage: modron_core::Usage::default(),
+                stop_reason: modron_core::StopReason::EndTurn,
+                provider_blocks: vec![],
+            })
+        }
+    }
+
+    /// With a persistent partner that already has a kept session, a batch
+    /// still runs its items side by side on fresh sessions, up to the cap,
+    /// and a single hand-off afterwards continues the kept session.
+    async fn persistent_batch(
+        want: usize,
+        tool: DelegateTool,
+        items: usize,
+    ) -> (ToolOutcome, Arc<MeetingProvider>) {
+        use modron_core::SessionStore as _;
+        let dir = tempfile::tempdir().unwrap();
+        let provider = Arc::new(MeetingProvider {
+            want,
+            inflight: Default::default(),
+            peak: Default::default(),
+        });
+        let mut providers: HashMap<String, Arc<dyn modron_core::ModelProvider>> = HashMap::new();
+        providers.insert("mock".into(), provider.clone());
+        let store = Arc::new(InMemoryStore::default());
+        let lead = store.create_session("lead").await.unwrap().id;
+        store
+            .append(
+                lead,
+                &modron_core::SessionEvent::Task {
+                    text: "Fix 8 modules".into(),
+                },
+            )
+            .await
+            .unwrap();
+        let mut config = modron_core::EngineConfig::default();
+        config.personas.insert(
+            "partner".into(),
+            modron_core::PersonaSpec {
+                full_context: Some(true),
+                persistent: Some(true),
+                ..Default::default()
+            },
+        );
+        let engine = Arc::new(modron_core::Engine {
+            selector: Arc::new(StaticSelector::new("mock-model", "mock")),
+            providers,
+            tools: Arc::new(modron_core::ToolRegistry::new()),
+            store,
+            config,
+        });
+        let mut ctx = ctx_with(&engine, dir.path());
+        ctx.session_id = Some(lead);
+        let tasks: Vec<_> = (0..items)
+            .map(|i| serde_json::json!({"task": format!("Fix module {i}"), "description": format!("Module {i}")}))
+            .collect();
+        let out = tool
+            .execute(serde_json::json!({"tasks": tasks}), &ctx)
+            .await
+            .unwrap();
+        (out, provider)
+    }
+
+    #[tokio::test]
+    async fn a_batch_of_a_persistent_partner_runs_its_items_concurrently() {
+        let (out, provider) = persistent_batch(4, pair_tool(), 6).await;
+        assert!(!out.is_error, "{}", out.content);
+        assert!(
+            out.content.contains("6 subagents finished."),
+            "{}",
+            out.content
+        );
+        assert_eq!(
+            provider.peak.load(std::sync::atomic::Ordering::SeqCst),
+            4,
+            "the default cap is 4 at once"
+        );
+    }
+
+    #[tokio::test]
+    async fn max_parallel_raises_and_lowers_the_batch_cap() {
+        let (out, provider) = persistent_batch(6, pair_tool().with_max_parallel(6), 8).await;
+        assert!(!out.is_error, "{}", out.content);
+        assert_eq!(provider.peak.load(std::sync::atomic::Ordering::SeqCst), 6);
+        // Cap 1 runs one at a time: four never meet, so the turns fail.
+        let (out, provider) = persistent_batch(2, pair_tool().with_max_parallel(1), 2).await;
+        assert!(out.is_error, "{}", out.content);
+        assert_eq!(provider.peak.load(std::sync::atomic::Ordering::SeqCst), 1);
+        // The cap never exceeds the 8 items a batch may hold.
+        let wide = pair_tool().with_max_parallel(99);
+        assert!(wide.spec().description.contains("up to 8 at once"));
+    }
+
+    /// The pair default needs the agent to exist, and a subagent's own
+    /// children never inherit it.
+    #[tokio::test]
+    async fn the_pair_default_needs_a_defined_partner_at_the_top_level() {
+        let dir = tempfile::tempdir().unwrap();
+        let (engine, _mock, labels) = pair_engine(1);
+        let mut config = engine.config.clone();
+        config.personas.remove("partner");
+        let without = Arc::new(modron_core::Engine {
+            selector: Arc::new(StaticSelector::new("lead-model", "mock")),
+            providers: engine.providers.clone(),
+            tools: Arc::new(modron_core::ToolRegistry::new()),
+            store: Arc::new(InMemoryStore::default()),
+            config,
+        });
+        let out = pair_tool()
+            .execute(
+                serde_json::json!({"task": "x", "description": "Plain"}),
+                &ctx_with(&without, dir.path()),
+            )
+            .await
+            .unwrap();
+        assert!(!out.is_error, "{}", out.content);
+        assert_eq!(
+            *labels.lock().unwrap(),
+            vec!["delegate \u{b7} Plain".to_string()]
+        );
+    }
+
+    /// What the lead sees: in pair mode the description and the `agent`
+    /// schema say the default is the partner (and its model); otherwise
+    /// they keep naming `general`.
+    #[test]
+    fn the_description_names_the_partner_as_the_default_in_pair_mode() {
+        let pair = pair_tool().spec();
+        assert!(
+            pair.description
+                .contains("`partner`, your cheaper partner (cheap-model)"),
+            "{}",
+            pair.description
+        );
+        assert!(pair.description.contains("name another `agent`"));
+        // Fan-out steering lives here, not in the system prompt.
+        assert!(
+            pair.description
+                .contains("Independent parts go in ONE `tasks` call"),
+            "{}",
+            pair.description
+        );
+        assert!(pair.description.contains("up to 4 at once"));
+        assert!(pair.description.contains("self-contained brief"));
+        assert!(pair
+            .description
+            .contains("only for work that is sequential"));
+        assert!(pair.description.len() < 900, "keep it short");
+        assert!(DelegateTool::default()
+            .spec()
+            .description
+            .contains("run them in parallel"));
+        let wide = pair_tool().with_max_parallel(6).spec();
+        assert!(wide.description.contains("up to 6 at once"));
+        assert!(wide.parameters["properties"]["tasks"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("6 at a time"));
+        let agent_help = |spec: &ToolSpec| {
+            spec.parameters["properties"]["agent"]["description"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+        assert!(agent_help(&pair).contains("Default: partner (cheap-model, cheaper than you)"));
+        let batch_item = pair.parameters["properties"]["tasks"]["items"]["properties"]["agent"]
+            ["description"]
+            .as_str()
+            .unwrap();
+        assert!(batch_item.contains("Default: partner"), "{batch_item}");
+
+        let plain = DelegateTool::default().spec();
+        assert!(!plain.description.contains("partner"));
+        assert!(agent_help(&plain).contains("Default: general."));
     }
 }
 /// `merge_worktree` (Phase 6f): merge an isolated delegate's git worktree

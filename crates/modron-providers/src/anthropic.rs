@@ -938,12 +938,15 @@ pub fn build_body(req: &TurnRequest) -> Value {
 ///   "input_schema"}`; the LAST tool also carries
 ///   `cache_control: {"type": "ephemeral"}` — prompt cache breakpoint #2,
 ///   marking the end of the cacheable tools+system prefix.
-/// - the last content block of the last message also carries
-///   `cache_control` — breakpoint #3, so each turn reads the conversation
-///   so far from cache. Request-only trailing messages
-///   ([`TurnRequest::uncached_tail`]) stay after it.
+/// - rolling conversation breakpoints ([`apply_cache_breakpoints`]): the
+///   last eligible block of the last message the next turn repeats, and of
+///   the previous user turn when the 4-breakpoint budget allows, so each
+///   turn (and a pair-mode keep-warm replay) reads the conversation so far
+///   from cache. Request-only trailing messages
+///   ([`TurnRequest::uncached_tail`]) stay after them.
 pub fn build_body_with_prefix(req: &TurnRequest, system_prefix: &str) -> Value {
-    let mut body = build_body_inner(req);
+    let (mut body, repeated_end) = build_body_inner(req);
+    apply_cache_breakpoints(&mut body, repeated_end);
     if system_prefix.is_empty() {
         return body;
     }
@@ -971,7 +974,160 @@ pub fn build_body_with_prefix(req: &TurnRequest, system_prefix: &str) -> Value {
     body
 }
 
-fn build_body_inner(req: &TurnRequest) -> Value {
+/// Anthropic accepts at most this many `cache_control` breakpoints per request.
+const MAX_CACHE_BREAKPOINTS: usize = 4;
+
+/// Cache lifetime requested on every breakpoint. `5m` is the API default
+/// (no `ttl` field is sent); `1h` sends `"ttl": "1h"` in the request body
+/// (no beta header) and costs more per cache write.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CacheTtl {
+    #[default]
+    FiveMinutes,
+    OneHour,
+}
+
+impl CacheTtl {
+    /// Parse the `[cache] ttl` config value (`"5m"` or `"1h"`).
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim() {
+            "5m" => Some(Self::FiveMinutes),
+            "1h" => Some(Self::OneHour),
+            _ => None,
+        }
+    }
+}
+
+static CACHE_TTL_ONE_HOUR: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Set the process-wide cache TTL (called once at startup from config).
+pub fn set_cache_ttl(ttl: CacheTtl) {
+    CACHE_TTL_ONE_HOUR.store(
+        ttl == CacheTtl::OneHour,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
+/// The cache TTL in effect.
+pub fn cache_ttl() -> CacheTtl {
+    if CACHE_TTL_ONE_HOUR.load(std::sync::atomic::Ordering::Relaxed) {
+        CacheTtl::OneHour
+    } else {
+        CacheTtl::FiveMinutes
+    }
+}
+
+fn cache_marker(ttl: CacheTtl) -> Value {
+    match ttl {
+        CacheTtl::FiveMinutes => json!({ "type": "ephemeral" }),
+        CacheTtl::OneHour => json!({ "type": "ephemeral", "ttl": "1h" }),
+    }
+}
+
+/// Can this content block carry `cache_control`? Never thinking /
+/// redacted_thinking; text blocks must be non-empty.
+fn can_carry_cache_control(block: &Value) -> bool {
+    match block.get("type").and_then(Value::as_str) {
+        Some("text") => block
+            .get("text")
+            .and_then(Value::as_str)
+            .is_some_and(|t| !t.is_empty()),
+        Some("tool_use") | Some("tool_result") | Some("image") => true,
+        _ => false,
+    }
+}
+
+/// Index of the last block of `message`, no later than `upto`, that can
+/// carry a breakpoint.
+fn last_markable_block(message: &Value, upto: usize) -> Option<usize> {
+    message
+        .get("content")
+        .and_then(Value::as_array)?
+        .iter()
+        .take(upto.saturating_add(1))
+        .rposition(can_carry_cache_control)
+}
+
+/// Finalize prompt-cache breakpoints on an assembled body: rewrite the
+/// existing system/tool markers to the configured TTL, then add rolling
+/// conversation breakpoints within the 4-breakpoint cap. Body-only, so it
+/// is identical for API-key and subscription auth.
+///
+/// `repeated_end` is the last block the NEXT turn will repeat. Request-only
+/// trailing messages (the per-turn plan message, [`TurnRequest::uncached_tail`])
+/// come after it and never carry a marker: they change every turn, so a
+/// breakpoint on one is written and never read.
+///
+/// Message breakpoints: (1) the last markable block at or before
+/// `repeated_end`, so the next turn reads this whole prefix (falling back
+/// past thinking and empty text blocks); (2) the last markable block of the
+/// previous user message, which is where the prior request's breakpoint
+/// sat - a hit survives even when a long tool turn pushes the newest
+/// marker past the 20-block lookback.
+fn apply_cache_breakpoints(body: &mut Value, repeated_end: RepeatedEnd) {
+    apply_cache_breakpoints_with(body, cache_ttl(), repeated_end);
+}
+
+fn apply_cache_breakpoints_with(body: &mut Value, ttl: CacheTtl, repeated_end: RepeatedEnd) {
+    let marker = cache_marker(ttl);
+    let mut used = 0usize;
+    for key in ["system", "tools"] {
+        if let Some(items) = body.get_mut(key).and_then(Value::as_array_mut) {
+            for item in items {
+                if item.get("cache_control").is_some() {
+                    item["cache_control"] = marker.clone();
+                    used += 1;
+                }
+            }
+        }
+    }
+    let budget = MAX_CACHE_BREAKPOINTS.saturating_sub(used).min(2);
+    let Some((end_message, end_block)) = repeated_end else {
+        return;
+    };
+    if budget == 0 {
+        return;
+    }
+    let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) else {
+        return;
+    };
+    let Some(last) = messages.len().checked_sub(1) else {
+        return;
+    };
+    // (message index, block index) targets, newest first.
+    let mut targets: Vec<(usize, usize)> = Vec::new();
+    if let Some((mi, bi)) = (0..=end_message.min(last)).rev().find_map(|mi| {
+        let upto = if mi == end_message {
+            end_block
+        } else {
+            usize::MAX
+        };
+        last_markable_block(&messages[mi], upto).map(|bi| (mi, bi))
+    }) {
+        targets.push((mi, bi));
+        if budget > 1 {
+            if let Some(second) = (0..mi)
+                .rev()
+                .filter(|&i| messages[i].get("role").and_then(Value::as_str) == Some("user"))
+                .find_map(|i| last_markable_block(&messages[i], usize::MAX).map(|bi| (i, bi)))
+            {
+                targets.push(second);
+            }
+        }
+    }
+    for (mi, bi) in targets {
+        messages[mi]["content"][bi]["cache_control"] = marker.clone();
+    }
+}
+
+/// The wire position `(message, block)` of the last content block the next
+/// turn repeats; `None` when every message is request-only.
+type RepeatedEnd = Option<(usize, usize)>;
+
+/// The body without conversation breakpoints, and where the repeated part of
+/// the conversation ends (see [`apply_cache_breakpoints`]).
+fn build_body_inner(req: &TurnRequest) -> (Value, RepeatedEnd) {
     let mut messages: Vec<Value> = Vec::new();
     let mut last_role: Option<&'static str> = None;
     // Stored thinking blocks go back only on a request that itself turns
@@ -986,7 +1142,7 @@ fn build_body_inner(req: &TurnRequest) -> Value {
         .len()
         .checked_sub(req.uncached_tail.min(req.messages.len()) + 1);
     // Wire position (message, block) of `cached_last`'s last block.
-    let mut breakpoint: Option<(usize, usize)> = None;
+    let mut repeated_end: RepeatedEnd = None;
 
     for (index, message) in req.messages.iter().enumerate() {
         let (role, blocks): (&'static str, Vec<Value>) = match message.role {
@@ -1072,26 +1228,7 @@ fn build_body_inner(req: &TurnRequest) -> Value {
         if Some(index) == cached_last {
             let wire = messages.len() - 1;
             let count = messages[wire]["content"].as_array().map_or(0, Vec::len);
-            breakpoint = count.checked_sub(1).map(|block| (wire, block));
-        }
-    }
-
-    // Prompt cache breakpoint #3: the last content block of the last
-    // message the next turn repeats, so the next turn (and a keep-warm
-    // replay) reads the whole conversation so far from cache instead of
-    // paying for it again. A request-only plan message after it would
-    // change every turn: a breakpoint on it would be written and never
-    // read. Thinking blocks cannot carry cache_control.
-    if let Some(block) = breakpoint.and_then(|(wire, block)| {
-        messages
-            .get_mut(wire)
-            .and_then(|m| m.get_mut("content"))
-            .and_then(Value::as_array_mut)
-            .and_then(|blocks| blocks.get_mut(block))
-    }) {
-        let kind = block.get("type").and_then(Value::as_str).unwrap_or("");
-        if kind != "thinking" && kind != "redacted_thinking" {
-            block["cache_control"] = json!({ "type": "ephemeral" });
+            repeated_end = count.checked_sub(1).map(|block| (wire, block));
         }
     }
 
@@ -1143,7 +1280,7 @@ fn build_body_inner(req: &TurnRequest) -> Value {
         }
         body["output_config"]["effort"] = json!(effort.label());
     }
-    body
+    (body, repeated_end)
 }
 
 /// Model-id prefixes that accept `thinking: {type: "adaptive", display:
@@ -1388,7 +1525,7 @@ pub fn build_subscription_body(
         .find(|m| m.role == Role::User)
         .map(|m| m.content.as_str())
         .unwrap_or("");
-    let mut body = build_body_inner(&prefixed);
+    let (mut body, repeated_end) = build_body_inner(&prefixed);
     let mut system = vec![
         json!({
             "type": "text",
@@ -1411,6 +1548,7 @@ pub fn build_subscription_body(
     body["metadata"] = json!({
         "user_id": crate::claude_code::metadata_user_id(session_id, account_id),
     });
+    apply_cache_breakpoints(&mut body, repeated_end);
     body
 }
 
@@ -1575,6 +1713,45 @@ mod tests {
             "{}",
             key_provider.messages_url()
         );
+    }
+
+    /// Count `cache_control` markers in the system blocks and tools.
+    fn count_markers(items: Option<&Value>) -> usize {
+        items
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter(|b| b.get("cache_control").is_some())
+                    .count()
+            })
+            .unwrap_or(0)
+    }
+
+    /// cache_control markers in system + tools only (conversation
+    /// breakpoints are counted separately).
+    fn prefix_markers(body: &Value) -> usize {
+        count_markers(body.get("system")) + count_markers(body.get("tools"))
+    }
+
+    /// cache_control markers anywhere in the messages: (message, block).
+    fn message_markers(body: &Value) -> Vec<(usize, usize)> {
+        let mut out = Vec::new();
+        for (mi, m) in body["messages"].as_array().unwrap().iter().enumerate() {
+            for (bi, b) in m["content"].as_array().unwrap().iter().enumerate() {
+                if b.get("cache_control").is_some() {
+                    out.push((mi, bi));
+                }
+            }
+        }
+        out
+    }
+
+    /// The end of a body whose every message the next turn repeats.
+    fn whole(body: &Value) -> RepeatedEnd {
+        let messages = body["messages"].as_array()?;
+        let last = messages.len().checked_sub(1)?;
+        let blocks = messages[last]["content"].as_array()?.len();
+        Some((last, blocks.checked_sub(1)?))
     }
 
     fn sample_request() -> TurnRequest {
@@ -1850,7 +2027,7 @@ mod tests {
     }
 
     #[test]
-    fn cache_control_marks_system_last_tool_and_last_message_only() {
+    fn prefix_cache_control_is_on_system_and_last_tool_only() {
         let mut req = sample_request();
         req.tools.push(ToolSpec {
             name: "read".into(),
@@ -1864,14 +2041,13 @@ mod tests {
         });
         let body = build_body(&req);
 
-        // Exactly three breakpoints in the whole body: system block, last
-        // tool, last message.
-        let serialized = body.to_string();
+        // Prefix breakpoints: system block + last tool only.
         assert_eq!(
-            serialized.matches("cache_control").count(),
-            3,
-            "body must carry exactly three cache_control breakpoints: {serialized}"
+            prefix_markers(&body),
+            2,
+            "system + last tool carry the prefix breakpoints: {body}"
         );
+        assert!(body["system"][0].get("cache_control").is_some());
 
         let tools = body["tools"].as_array().unwrap();
         assert_eq!(tools.len(), 3);
@@ -1902,7 +2078,7 @@ mod tests {
         let tools = body["tools"].as_array().unwrap();
         assert!(tools[0].get("cache_control").is_none());
         assert_eq!(tools[1]["cache_control"]["type"], "ephemeral");
-        assert_eq!(body.to_string().matches("cache_control").count(), 2);
+        assert_eq!(prefix_markers(&body), 1);
     }
 
     #[test]
@@ -1924,24 +2100,7 @@ mod tests {
         assert_eq!(system[0]["type"], "text");
         assert_eq!(system[0]["text"], "You are Modron.");
         assert_eq!(system[0]["cache_control"]["type"], "ephemeral");
-        assert_eq!(body.to_string().matches("cache_control").count(), 2);
-    }
-
-    #[test]
-    fn only_the_last_message_block_is_a_breakpoint() {
-        let mut req = sample_request();
-        req.messages
-            .push(Message::tool_result("toolu_2", &ToolOutcome::err("boom")));
-        let body = build_body(&req);
-        let messages = body["messages"].as_array().unwrap();
-        let last = messages.last().unwrap()["content"].as_array().unwrap();
-        assert_eq!(last.last().unwrap()["cache_control"]["type"], "ephemeral");
-        let marked = messages
-            .iter()
-            .flat_map(|m| m["content"].as_array().unwrap())
-            .filter(|b| b.get("cache_control").is_some())
-            .count();
-        assert_eq!(marked, 1, "one message breakpoint: {messages:?}");
+        assert_eq!(prefix_markers(&body), 1);
     }
 
     #[test]
@@ -1971,10 +2130,280 @@ mod tests {
         assert!(body.get("system").is_none());
         assert!(body.get("tools").is_none());
         assert_eq!(
-            body.to_string().matches("cache_control").count(),
-            1,
-            "only the message breakpoint without a system block or tools"
+            prefix_markers(&body),
+            0,
+            "no prefix breakpoints without a system block or tools"
         );
+    }
+
+    fn assistant_with(text: &str, calls: &[(&str, &str)]) -> Message {
+        let mut m = Message::assistant(text);
+        m.tool_calls = calls
+            .iter()
+            .map(|(id, name)| ToolCall {
+                id: (*id).into(),
+                name: (*name).into(),
+                arguments: json!({}),
+            })
+            .collect();
+        m
+    }
+
+    #[test]
+    fn text_only_history_marks_last_and_previous_user_message() {
+        let mut req = sample_request();
+        req.messages = vec![
+            Message::user("one"),
+            Message::assistant("a"),
+            Message::user("two"),
+            Message::assistant("b"),
+            Message::user("three"),
+        ];
+        let body = build_body(&req);
+        // system + tool + 2 messages = 4 total.
+        assert_eq!(message_markers(&body), vec![(2, 0), (4, 0)]);
+        assert_eq!(body.to_string().matches("cache_control").count(), 4);
+    }
+
+    #[test]
+    fn a_request_only_tail_never_carries_a_breakpoint_but_the_rolling_pair_stays_before_it() {
+        let mut req = sample_request();
+        req.messages = vec![
+            Message::user("task"),
+            assistant_with("", &[("t1", "glob")]),
+            Message::tool_result("t1", &ToolOutcome::ok("x")),
+            assistant_with("", &[("t2", "glob")]),
+            Message::tool_result("t2", &ToolOutcome::ok("y")),
+            Message::user("Current plan:\n[todo] step"),
+        ];
+        req.uncached_tail = 1;
+        let body = build_body(&req);
+        // The plan shares the last user message with t2's result (blocks 0
+        // and 1): the marker is on the result, not the plan; the second
+        // rolling marker is the previous user message (t1's result).
+        assert_eq!(message_markers(&body), vec![(2, 0), (4, 0)]);
+        assert_eq!(body["messages"][4]["content"][1]["type"], "text");
+        assert!(body["messages"][4]["content"][1]
+            .get("cache_control")
+            .is_none());
+        assert_eq!(body.to_string().matches("cache_control").count(), 4);
+        let sub = build_subscription_body(&req, "sess", None);
+        assert_eq!(message_markers(&sub), vec![(4, 0)]);
+    }
+
+    #[test]
+    fn a_tail_that_is_the_whole_request_has_no_message_breakpoint() {
+        let mut req = sample_request();
+        req.messages = vec![Message::user("only the plan")];
+        req.uncached_tail = 1;
+        assert!(message_markers(&build_body(&req)).is_empty());
+    }
+
+    #[test]
+    fn the_breakpoint_falls_back_past_a_thinking_block_before_the_tail() {
+        let mut body = json!({
+            "messages": [
+                {"role": "user", "content": [{"type": "text", "text": "q"}]},
+                {"role": "assistant", "content": [
+                    {"type": "text", "text": "answer"},
+                    {"type": "thinking", "thinking": "hm", "signature": "s"},
+                ]},
+                {"role": "user", "content": [{"type": "text", "text": "plan"}]},
+            ],
+        });
+        // The next turn repeats up to the assistant message's last block.
+        apply_cache_breakpoints_with(&mut body, CacheTtl::FiveMinutes, Some((1, 1)));
+        assert_eq!(message_markers(&body), vec![(0, 0), (1, 0)]);
+    }
+
+    #[test]
+    fn single_message_gets_one_conversation_breakpoint() {
+        let mut req = sample_request();
+        req.messages = vec![Message::user("only")];
+        let body = build_body(&req);
+        assert_eq!(message_markers(&body), vec![(0, 0)]);
+    }
+
+    #[test]
+    fn tool_use_and_tool_result_blocks_carry_breakpoints() {
+        let mut req = sample_request();
+        req.messages = vec![
+            Message::user("go"),
+            assistant_with("", &[("t1", "glob"), ("t2", "glob")]),
+            Message::tool_result("t1", &ToolOutcome::ok("x")),
+            Message::tool_result("t2", &ToolOutcome::ok("y")),
+        ];
+        let body = build_body(&req);
+        // Tool results merge into one user message (index 2) with 2 blocks;
+        // the marker lands on its LAST block; the previous user message is 0.
+        assert_eq!(message_markers(&body), vec![(0, 0), (2, 1)]);
+        let msgs = body["messages"].as_array().unwrap();
+        assert_eq!(msgs[2]["content"][1]["type"], "tool_result");
+
+        // Trailing assistant tool_use: marker goes on the tool_use block.
+        req.messages.truncate(2);
+        let body = build_body(&req);
+        assert_eq!(message_markers(&body), vec![(0, 0), (1, 1)]);
+        assert_eq!(body["messages"][1]["content"][1]["type"], "tool_use");
+    }
+
+    #[test]
+    fn trailing_thinking_block_never_carries_cache_control() {
+        let mut req = sample_request();
+        req.model = "claude-sonnet-5-5".into();
+        req.reasoning_summary = true;
+        let mut m = Message::assistant("answer");
+        m.provider_blocks = vec![ProviderBlock {
+            provider: PROVIDER_ID.into(),
+            api: REPLAY_API.into(),
+            kind: "thinking".into(),
+            index: 0,
+            payload: json!({"type": "thinking", "thinking": "hm", "signature": "sig"}),
+        }];
+        req.messages = vec![Message::user("q"), m];
+        let mut body = build_body(&req);
+        // Force a thinking block to be last in the final message.
+        body["messages"][1]["content"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"type": "redacted_thinking", "data": "x"}));
+        for msg in body["messages"].as_array_mut().unwrap() {
+            for b in msg["content"].as_array_mut().unwrap() {
+                b.as_object_mut().unwrap().remove("cache_control");
+            }
+        }
+        let end = whole(&body);
+        apply_cache_breakpoints_with(&mut body, CacheTtl::FiveMinutes, end);
+        for msg in body["messages"].as_array().unwrap() {
+            for b in msg["content"].as_array().unwrap() {
+                let t = b["type"].as_str().unwrap();
+                if t == "thinking" || t == "redacted_thinking" {
+                    assert!(b.get("cache_control").is_none(), "{t} must stay bare");
+                }
+            }
+        }
+        let marked = message_markers(&body);
+        assert!(
+            marked.contains(&(1, 1)),
+            "falls back to the text block: {marked:?}"
+        );
+    }
+
+    #[test]
+    fn image_blocks_can_carry_breakpoints_and_empty_text_cannot() {
+        let img = json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AA"}});
+        assert!(can_carry_cache_control(&img));
+        assert!(!can_carry_cache_control(
+            &json!({"type": "text", "text": ""})
+        ));
+        assert!(!can_carry_cache_control(
+            &json!({"type": "thinking", "thinking": "x"})
+        ));
+        // A user message ending in an image-only content array marks the image.
+        let mut body = json!({
+            "messages": [{"role": "user", "content": [img, {"type": "text", "text": ""}]}]
+        });
+        let end = whole(&body);
+        apply_cache_breakpoints_with(&mut body, CacheTtl::FiveMinutes, end);
+        assert!(body["messages"][0]["content"][0]
+            .get("cache_control")
+            .is_some());
+        assert!(body["messages"][0]["content"][1]
+            .get("cache_control")
+            .is_none());
+    }
+
+    #[test]
+    fn total_breakpoints_never_exceed_four() {
+        // Subscription shape: 2 system markers + tools marker leaves one slot.
+        let mut req = sample_request();
+        req.messages = vec![
+            Message::user("one"),
+            Message::assistant("a"),
+            Message::user("two"),
+        ];
+        let body = build_subscription_body(&req, "sess", None);
+        let total = body.to_string().matches("cache_control").count();
+        assert!(total <= MAX_CACHE_BREAKPOINTS, "{total} breakpoints");
+        assert_eq!(prefix_markers(&body), 3);
+        assert_eq!(message_markers(&body), vec![(2, 0)]);
+
+        // API-key shape with everything present: exactly 4.
+        let body = build_body(&req);
+        assert_eq!(body.to_string().matches("cache_control").count(), 4);
+
+        // Fully saturated prefix: no message markers at all.
+        let mut saturated = json!({
+            "system": [
+                {"type":"text","text":"a","cache_control":{"type":"ephemeral"}},
+                {"type":"text","text":"b","cache_control":{"type":"ephemeral"}},
+            ],
+            "tools": [
+                {"name":"x","cache_control":{"type":"ephemeral"}},
+                {"name":"y","cache_control":{"type":"ephemeral"}},
+            ],
+            "messages": [{"role":"user","content":[{"type":"text","text":"hi"}]}],
+        });
+        let end = whole(&saturated);
+        apply_cache_breakpoints_with(&mut saturated, CacheTtl::FiveMinutes, end);
+        assert_eq!(saturated.to_string().matches("cache_control").count(), 4);
+    }
+
+    /// Remove every cache_control so bodies can be compared byte-for-byte
+    /// the way the API's prefix hash sees them.
+    fn strip_markers(value: &mut Value) {
+        match value {
+            Value::Object(map) => {
+                map.remove("cache_control");
+                map.values_mut().for_each(strip_markers);
+            }
+            Value::Array(items) => items.iter_mut().for_each(strip_markers),
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn earlier_turns_are_byte_stable_as_the_conversation_grows() {
+        let mut req = sample_request();
+        let mut turns: Vec<Value> = Vec::new();
+        for i in 0..4 {
+            let mut body = build_body(&req);
+            strip_markers(&mut body);
+            turns.push(body);
+            let id = format!("n{i}");
+            req.messages.push(assistant_with("step", &[(&id, "glob")]));
+            req.messages
+                .push(Message::tool_result(&id, &ToolOutcome::ok("out")));
+        }
+        for pair in turns.windows(2) {
+            assert_eq!(pair[0]["system"], pair[1]["system"]);
+            assert_eq!(pair[0]["tools"], pair[1]["tools"]);
+            let (a, b) = (
+                pair[0]["messages"].as_array().unwrap(),
+                pair[1]["messages"].as_array().unwrap(),
+            );
+            // Every message of the earlier turn is a prefix of the later one
+            // (the last may have grown through role-merging).
+            for (x, y) in a.iter().zip(b.iter()).take(a.len() - 1) {
+                assert_eq!(x, y);
+            }
+        }
+    }
+
+    #[test]
+    fn one_hour_ttl_is_applied_to_every_breakpoint_in_the_body() {
+        let mut body = build_body(&sample_request());
+        let end = whole(&body);
+        apply_cache_breakpoints_with(&mut body, CacheTtl::OneHour, end);
+        let s = body.to_string();
+        assert_eq!(
+            s.matches("cache_control").count(),
+            s.matches(r#""ttl":"1h""#).count()
+        );
+        assert!(s.contains(r#""ttl":"1h""#));
+        assert_eq!(CacheTtl::parse("1h"), Some(CacheTtl::OneHour));
+        assert_eq!(CacheTtl::parse("5m"), Some(CacheTtl::FiveMinutes));
+        assert_eq!(CacheTtl::parse("2h"), None);
     }
 
     #[test]

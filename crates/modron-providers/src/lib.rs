@@ -23,7 +23,7 @@ pub mod routers;
 pub use routers::{KevRouter, LlmJudgeRouter};
 pub mod stream;
 
-pub use anthropic::AnthropicProvider;
+pub use anthropic::{cache_ttl, set_cache_ttl, AnthropicProvider, CacheTtl};
 pub use factory::{provider_from_config, provider_from_env, provider_from_env_with};
 pub use openai_compat::OpenAiCompatProvider;
 pub use openai_responses::OpenAiResponsesProvider;

@@ -420,14 +420,13 @@ fn a_during_pending_approval_decides_option_one() {
     pending(&mut snapshot);
     h.push(&snapshot);
     h.wait_for("approval", |s| s.contains("allow all"));
-    h.send(key("a"));
-    assert_eq!(h.action(), Some(UiAction::Decide(1)));
-    h.send(key("y"));
-    assert_eq!(h.action(), Some(UiAction::Decide(0)));
-    h.send(key("s"));
-    assert_eq!(h.action(), Some(UiAction::Decide(2)));
-    h.send(key("n"));
-    assert_eq!(h.action(), Some(UiAction::Decide(3)));
+    // Each answer hides its strip, so every key meets a fresh request.
+    for (id, (name, option)) in [("a", 1), ("y", 0), ("s", 2), ("n", 3)].into_iter().enumerate() {
+        h.push(&approval_named(&format!("req-{id}")));
+        h.wait_for("approval", |s| s.contains("allow all"));
+        h.send(key(name));
+        assert_eq!(h.action(), Some(UiAction::Decide(option)));
+    }
 }
 
 #[test]
@@ -1181,4 +1180,40 @@ fn a_saved_key_moves_setup_to_the_model_step_and_a_pick_lands_in_the_chat() {
         "the pick is saved as the default: {actions:?}"
     );
     h.wait_for("chat", |s| !s.contains("step 2 of 2"));
+}
+
+#[test]
+fn the_approval_strip_goes_the_moment_the_decision_is_sent() {
+    let mut h = Harness::new();
+    let mut snapshot = approval_named("req-1");
+    h.push(&snapshot);
+    h.wait_for("approval", |s| s.contains("allow once"));
+    h.send(key("y"));
+    assert_eq!(h.action(), Some(UiAction::Decide(0)));
+    // No snapshot has arrived since the answer: the strip is already gone.
+    h.wait_for("strip gone", |s| !s.contains("allow once"));
+    // A second press is dead (the same approval is never counted twice).
+    h.send(key("y"));
+    assert_eq!(h.host.try_action(), None);
+    // The core still lists the request until the server echoes it: the
+    // strip stays hidden through that stale snapshot.
+    h.push(&snapshot);
+    h.wait_for("still hidden", |s| !s.contains("allow once"));
+    // The server refused the answer: the core restored the request and set
+    // an error, so the strip returns.
+    snapshot.last_error = Some("refused".into());
+    h.push(&snapshot);
+    h.wait_for("strip back", |s| s.contains("allow once"));
+}
+
+#[test]
+fn the_next_queued_approval_shows_after_the_first_is_answered() {
+    let mut h = Harness::new();
+    h.push(&approval_named("req-1"));
+    h.wait_for("first", |s| s.contains("allow once"));
+    h.send(key("y"));
+    assert_eq!(h.action(), Some(UiAction::Decide(0)));
+    h.wait_for("strip gone", |s| !s.contains("allow once"));
+    h.push(&approval_named("req-2"));
+    h.wait_for("second", |s| s.contains("allow once"));
 }

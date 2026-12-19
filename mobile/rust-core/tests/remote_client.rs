@@ -2699,3 +2699,74 @@ async fn shell_private_and_persist_default_model_send_their_frames() {
     server.await.expect("server task");
     client.disconnect();
 }
+
+/// Drives one approval through a server that answers the decision with an
+/// `Error` echoing the Approve frame's id, of the given kind.
+async fn approval_refused_with(kind: modron_protocol::ErrorKind) -> (bool, Option<String>) {
+    let listener = bind_server().await;
+    let url = url_of(&listener).await;
+    let session = session_id();
+
+    let server = tokio::spawn(async move {
+        let mut ws = accept_ws(&listener).await;
+        greet(&mut ws).await;
+        let _attach = read_frame(&mut ws).await;
+        send_frame(
+            &mut ws,
+            &snapshot_frame(session, 0, vec![], LiveState::default()),
+        )
+        .await;
+        send_frame(
+            &mut ws,
+            &Frame::event(
+                Some(session),
+                1,
+                Payload::ApprovalRequested {
+                    request_id: "req-1".into(),
+                    call: lj_call("req-1", "bash", "ls"),
+                    agent: None,
+                    deadline_ms: None,
+                },
+            ),
+        )
+        .await;
+        let approve = read_frame(&mut ws).await;
+        let mut refusal = Frame::event(
+            None,
+            0,
+            Payload::Error {
+                message: "refused".into(),
+                kind: Some(kind),
+            },
+        );
+        refusal.id = approve.id;
+        send_frame(&mut ws, &refusal).await;
+        let _ = ws.next().await;
+    });
+
+    let client = connect_client(&url).await;
+    client.attach(session, 0).expect("attach");
+    wait_for(&client, |snap| snap.pending_approval.is_some()).await;
+    client
+        .approve("req-1", Decision::AllowOnce)
+        .expect("approve");
+    // The strip goes at once, before any server word.
+    assert!(client.state().pending_approval.is_none());
+    wait_for(&client, |snap| snap.last_error.is_some()).await;
+    let state = client.state();
+    server.abort();
+    (state.pending_approval.is_some(), state.last_error)
+}
+
+#[tokio::test]
+async fn a_refused_approval_answer_puts_the_strip_back() {
+    let (shown, error) = approval_refused_with(modron_protocol::ErrorKind::Forbidden).await;
+    assert!(shown, "the request is still open on the server");
+    assert_eq!(error.as_deref(), Some("refused"));
+}
+
+#[tokio::test]
+async fn an_approval_someone_else_answered_first_stays_gone() {
+    let (shown, _) = approval_refused_with(modron_protocol::ErrorKind::NotFound).await;
+    assert!(!shown, "already resolved elsewhere: nothing to restore");
+}

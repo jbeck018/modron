@@ -3,12 +3,13 @@
 //! `edit` and `write` show what they changed; a shell command that writes
 //! files (`sed -i`, `perl -pi`, a script, `git apply`) did not. Before the
 //! command runs, [`Snapshot::take`] keeps the files the command names and,
-//! in a git work tree, the set of paths `git status` already lists. After
-//! it, [`Snapshot::changes`] diffs every named file that changed and every
-//! path that became dirty (against `HEAD`, which equals what was on disk
-//! while the path was clean). Paths that were already dirty and are not
-//! named in the command cannot be diffed (their earlier content is unknown)
-//! and are left out.
+//! in a git work tree, the paths `git status` already lists together with
+//! what they held (within a byte budget). After it, [`Snapshot::changes`]
+//! diffs every named file that changed, every path that became dirty
+//! (against `HEAD`, which equals what was on disk while the path was clean)
+//! and every already-dirty path whose content moved (against the kept
+//! copy), so only what the command did is shown. An already-dirty path
+//! whose content was too much to keep is left out.
 //!
 //! The section goes into the bash result above its `exit code` line:
 //!
@@ -22,10 +23,10 @@
 //! Clients split it off into the tool block's change rows
 //! (`modron_view::fill_tool_output`).
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// The line that starts the section (`modron_view::BASH_CHANGES_MARKER`).
 pub const MARKER: &str = "files changed by this command:";
@@ -45,20 +46,35 @@ const MAX_ROWS: usize = 40;
 const MAX_DIFF_CELLS: usize = 1_000_000;
 /// `git` gets this long to answer; past it the git half is skipped.
 const GIT_TIMEOUT: Duration = Duration::from_millis(1500);
+/// The whole after-the-command comparison stops reading files past this.
+const COMPARE_BUDGET: Duration = Duration::from_millis(2500);
+/// Content kept, in all, for paths that were already dirty.
+const MAX_SNAPSHOT_BYTES: usize = 2 * 1024 * 1024;
+/// A shown line is cut to this many characters.
+const MAX_LINE_CHARS: usize = 160;
+
+/// What an already-dirty path held before the command: `None` when it was
+/// not kept (over the byte budget), `Some(None)` when the file was absent.
+type Kept = Option<Option<Vec<u8>>>;
 
 /// The state of the work tree before a command.
 pub struct Snapshot {
     working_dir: PathBuf,
     /// Files the command names: (path, content before; `None` = absent).
     named: Vec<(PathBuf, Option<Vec<u8>>)>,
-    /// The git work tree's root and the paths dirty before the command.
-    git: Option<(PathBuf, HashSet<String>)>,
+    /// The git work tree's root and the paths dirty before the command,
+    /// with what each held.
+    git: Option<(PathBuf, HashMap<String, Kept>)>,
 }
 
 impl Snapshot {
     /// Keep what [`Self::changes`] compares against. Cheap for a command
     /// that only reads: no git call, and only the files it names.
     pub fn take(command: &str, working_dir: &Path) -> Self {
+        // Resolved, so a named path and git's (always resolved) root agree
+        // on one spelling per file (macOS `/var` vs `/private/var`).
+        let resolved = working_dir.canonicalize();
+        let working_dir = resolved.as_deref().unwrap_or(working_dir);
         let mut named = Vec::new();
         let mut seen = HashSet::new();
         for word in command_words(command) {
@@ -82,7 +98,18 @@ impl Snapshot {
         let git = if read_only(command) {
             None
         } else {
-            git_root(working_dir).and_then(|root| git_dirty(&root).map(|dirty| (root, dirty)))
+            git_root(working_dir).and_then(|root| {
+                let dirty = git_dirty(&root)?;
+                let mut budget = MAX_SNAPSHOT_BYTES;
+                let kept = dirty
+                    .into_iter()
+                    .map(|rel| {
+                        let kept = keep(&root.join(&rel), &mut budget);
+                        (rel, kept)
+                    })
+                    .collect();
+                Some((root, kept))
+            })
         };
         Self {
             working_dir: working_dir.to_path_buf(),
@@ -108,17 +135,26 @@ impl Snapshot {
         }
         if let Some((root, dirty_before)) = &self.git {
             if let Some(dirty_after) = git_dirty(root) {
-                let fresh: BTreeSet<&String> = dirty_after
-                    .iter()
-                    .filter(|p| !dirty_before.contains(*p))
-                    .collect();
-                for rel in fresh {
+                // Newly dirty paths, paths dirty before whose content moved
+                // and paths that were put back (clean now).
+                let candidates: BTreeSet<&String> =
+                    dirty_after.iter().chain(dirty_before.keys()).collect();
+                let started = Instant::now();
+                for rel in candidates {
+                    if started.elapsed() > COMPARE_BUDGET {
+                        break;
+                    }
                     let path = root.join(rel);
                     if done.contains(&path) || !inside(&self.working_dir, &path) {
                         continue;
                     }
+                    let before = match dirty_before.get(rel) {
+                        Some(Some(content)) => content.clone(),
+                        // Dirty before and not kept: unknown, left out.
+                        Some(None) => continue,
+                        None => git_head_content(root, rel),
+                    };
                     let after = read_small(&path);
-                    let before = git_head_content(root, rel);
                     if before != after {
                         files.push(FileChange {
                             path,
@@ -200,8 +236,8 @@ impl FileChange {
             let rows = hunk
                 .removed
                 .iter()
-                .map(|l| format!("- {l}"))
-                .chain(hunk.added.iter().map(|l| format!("+ {l}")));
+                .map(|l| shown("- ", l))
+                .chain(hunk.added.iter().map(|l| shown("+ ", l)));
             for row in rows {
                 if used >= MAX_ROWS_PER_FILE || *rows_left == 0 {
                     let shown = out
@@ -401,6 +437,35 @@ fn inside(root: &Path, path: &Path) -> bool {
     normalize(path).starts_with(normalize(root))
 }
 
+/// A diff row: `prefix` plus the line, cut at [`MAX_LINE_CHARS`].
+fn shown(prefix: &str, line: &str) -> String {
+    let mut out = String::from(prefix);
+    if line.chars().count() > MAX_LINE_CHARS {
+        out.extend(line.chars().take(MAX_LINE_CHARS));
+        out.push('\u{2026}');
+    } else {
+        out.push_str(line);
+    }
+    out
+}
+
+/// What to remember of `path` before a command: its content while the
+/// shared `budget` lasts.
+fn keep(path: &Path, budget: &mut usize) -> Kept {
+    match std::fs::metadata(path) {
+        Ok(meta) if meta.is_file() => {
+            let content = read_small(path)?;
+            if content.len() > *budget {
+                return None;
+            }
+            *budget -= content.len();
+            Some(Some(content))
+        }
+        // Absent (or not a regular file): nothing to keep, nothing to fear.
+        _ => Some(None),
+    }
+}
+
 /// A regular file's bytes; `None` when absent. A file past the diff limit
 /// keeps only its first bytes plus one, so a change is still seen as one
 /// by size or content and reported without a diff.
@@ -575,15 +640,44 @@ mod tests {
     }
 
     #[test]
-    fn a_path_dirty_before_and_not_named_is_left_out() {
+    fn an_already_dirty_unnamed_path_shows_only_what_the_command_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        git_tree(root, "printf 'a\\nb\\nc\\n' > f.txt && echo x > g.txt");
+        // The user's own edit, before the command: a -> A.
+        std::fs::write(root.join("f.txt"), "A\nb\nc\n").unwrap();
+        std::fs::write(root.join("w.sh"), "printf 'A\\nb\\nC\\n' > f.txt\n").unwrap();
+        let snap = Snapshot::take("sh w.sh", root);
+        run(root, "sh w.sh");
+        let section = snap.changes().expect("the command's own change");
+        assert!(section.contains("f.txt:3 (+1 -1)\n- c\n+ C"), "{section}");
+        assert!(!section.contains("- a"), "{section}");
+        assert!(!section.contains("g.txt"), "{section}");
+    }
+
+    #[test]
+    fn an_already_dirty_path_the_command_leaves_alone_is_not_reported() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         git_tree(root, "echo a > f.txt");
         std::fs::write(root.join("f.txt"), "b\n").unwrap();
-        std::fs::write(root.join("w.sh"), "echo c > f.txt\n").unwrap();
+        std::fs::write(root.join("w.sh"), "echo hi > /dev/null\n").unwrap();
         let snap = Snapshot::take("sh w.sh", root);
         run(root, "sh w.sh");
         assert_eq!(snap.changes(), None);
+    }
+
+    #[test]
+    fn a_long_changed_line_is_cut() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "x\n").unwrap();
+        let command = "printf '%0300d\\n' 7 > a.txt";
+        let snap = Snapshot::take(command, dir.path());
+        run(dir.path(), command);
+        let section = snap.changes().unwrap();
+        let row = section.lines().find(|l| l.starts_with("+ ")).unwrap();
+        assert_eq!(row.chars().count(), 2 + MAX_LINE_CHARS + 1, "{row}");
+        assert!(row.ends_with('\u{2026}'));
     }
 
     #[test]

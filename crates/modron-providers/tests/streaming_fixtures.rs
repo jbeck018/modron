@@ -531,6 +531,7 @@ async fn anthropic_provider_blocks_from_another_provider_are_not_replayed() {
     let wire = modron_providers::anthropic::build_body(&req);
     assert_eq!(
         wire["messages"][1]["content"],
+        // The final message carries the rolling cache breakpoint.
         json!([{"type": "text", "text": "Done.", "cache_control": {"type": "ephemeral"}}])
     );
 }

@@ -75,3 +75,45 @@ fn router_config_models_apply() {
     // nothing is saved — the report stays honest about it.
     assert!(stdout.contains("saved:"), "{stdout}");
 }
+
+/// Item 0: `--config <file>` is a per-run overlay that the binary honours,
+/// and a missing overlay file is a clear usage error.
+#[test]
+fn config_flag_overlay_is_applied_and_missing_file_is_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let overlay = dir.path().join("overlay.toml");
+    std::fs::write(&overlay, "[router]\nmode = \"psychic\"\n").unwrap();
+    let run = |args: &[&str]| {
+        Command::new(modron_bin())
+            .args(args)
+            .env("HOME", &home)
+            .env_remove("MODRON_CONFIG")
+            .env("MODRON_SESSIONS_DIR", dir.path().join("s"))
+            .output()
+            .unwrap()
+    };
+    let out = run(&[
+        "--provider",
+        "mock",
+        "--config",
+        overlay.to_str().unwrap(),
+        "x",
+    ]);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("unknown router mode `psychic`"), "{stderr}");
+
+    let out = run(&["--provider", "mock", "--config", "/nonexistent/o.toml", "x"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("no such file"));
+
+    // Without the flag the same run is fine (the overlay changed it).
+    let out = run(&["--provider", "mock", "x"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

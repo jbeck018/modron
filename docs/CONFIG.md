@@ -17,6 +17,15 @@ Sources of truth in the code:
 - `MODRON_CONFIG` overrides the location. A value that ends in `.toml` or names
   an existing file is used as the file. Any other value is a directory that
   holds `config.toml`.
+- Per-run overlay: `modron --config <file.toml> ...` loads a TOML file and
+  merges it over the default config (`~/.config/modron/config.toml`). Tables
+  merge key by key, overlay keys win, arrays are replaced whole. A
+  `MODRON_CONFIG` that names a `.toml` file is the same kind of overlay (it
+  no longer replaces the default config); `--config` is applied after it. A
+  missing `--config` file is a usage error (exit 2); an unparsable overlay is
+  skipped with a warning. Use it to run ablations from config alone, for
+  example `--config ablate.toml` containing `[tools]` `compress_output =
+  false`. The overlay applies to the CLI and headless runs.
 - Precedence, per key: command-line flag, then environment variable, then
   `config.toml`, then built-in default. Four keys also have environment
   overrides: `default_provider`, `default_model`, `max_input_tokens` and
@@ -126,8 +135,9 @@ Other tokens, such as `GITHUB_TOKEN`, are kept so that tools can work.
 
 | Key | Type | Default | Effect |
 |---|---|---|---|
-| `compress_output` | bool | `true` | Trims the output of common commands before the model reads it: git status, log and push/pull, cargo build/test/nextest, pytest, jest/vitest, go test, npm/pnpm/yarn/bun, pip and uv installs, docker build/pull/push, make and go build, plus progress bars and repeated lines from any unpiped command. Error, warning and `file:line` lines are always kept, verbose flags (`-v`, `--nocapture` and the like) and piped commands are left alone, and the full output is saved to a private file named in a one-line footer. A `bash` call with `raw: true` skips trimming. Env: `MODRON_COMPRESS_OUTPUT=0` turns it off and wins over this key. |
-| `bash_interceptor` | bool | `true` | Refuse a model-issued `bash` command that is plainly file IO, with a short result that names the right tool: `cat`/`head`/`tail` of a workspace file (use `read`), `sed -i` and `perl -i` (use `edit`), and a heredoc or `echo`/`printf >` redirect into a workspace file (use `write`). Those tools show a diff in the approval strip. Pipelines, command lists (`&&`, `;`), `>>` appends from `echo`, and writes outside the working directory are never intercepted. A plain `cat FILE` inside such a list still counts as reading the file for the read-before-edit gate when it exits 0 with its full output. Set `false` to let every such command run. |
+| `compress_output` | bool | `true` | Trims the output of common commands before the model reads it: git status, log and push/pull, cargo build/test/nextest, pytest, jest/vitest, go test, npm/pnpm/yarn/bun, pip and uv installs, docker build/pull/push, make and go build, plus progress bars and repeated lines from any unpiped command. Error, warning and `file:line` lines are always kept, verbose flags (`-v`, `--nocapture` and the like) and piped commands are left alone, and the full output is saved to a private file named in a one-line footer. A `bash` call with `raw: true` skips trimming. It can be set from a `--config` overlay (for example `--config no-trim.toml` with `compress_output = false`), and headless runs honour it like any other run. Env: `MODRON_COMPRESS_OUTPUT=0` turns it off and wins over this key. |
+| `preflight` | bool | `false` | Check a model-issued `bash` command before running it, and refuse with a one-line reason (the command does not run, and no approval is asked) when: `sh -n` finds a syntax error; the first word of a command is not a shell builtin, a function defined in the same command, an existing path or a program on PATH; a `cd` goes to a directory that does not exist; or a `>`/`>>` redirect goes into a directory that does not exist. Built to have no false positives: heredoc bodies, `$(...)`, variables and globs are not judged; fallbacks (`a || b`), probes (`command -v x && x`) and conditions are never refused; and the file system and PATH checks stand down once an earlier part of the same command could have created the path or changed PATH (`mkdir`, a build tool, an interpreter, `source`, `export PATH=`). Commands you type yourself (`!`) are not checked. |
+| `bash_interceptor` | bool | `true` | Redirect a model-issued `bash` command that is plainly file IO to the file tool, without costing a turn. A plain `cat`/`head` of workspace files is served by the `read` tool (same output, marks the read-before-edit gate; one section per file) and returned as the bash result under a one-line hint; `tail` and `head -c` just run, with the hint. A heredoc (`cat > f <<'E'`, `tee f <<'E'`) or `echo`/`printf` redirect (`>`) into a workspace file is performed by the `write` tool (same approval and diff preview in Ask mode, checkpoint and read gate); if `write` refuses, its refusal is the result. A write the shell would expand (`$VAR`, an unquoted heredoc with expansions, `echo -e`, `printf` formats) or an append (`>>`) is refused with a pointer to `write`. `sed -i` and `perl -i` are refused in Ask approval mode (the user should see a diff in the approval) and run as written in yolo/allow modes, with a hint; bash already reports the changed files. Pipelines, command lists (`&&`, `;`), `>>` appends from `echo`, and writes outside the working directory are never intercepted. A plain `cat FILE` inside such a list still counts as reading the file for the read-before-edit gate when it exits 0 with its full output. Set `false` to let every such command run untouched. |
 
 In the app, `/trim off` and `/trim on` change it for the running modron process
 (every session a server hosts follows), and bare `/trim` shows it with the
@@ -135,6 +145,19 @@ context meter. While it is off the status line says `output trim off`. Once
 trimming has saved anything, the status line shows an estimate such as
 `trimmed ~12k tok` (4 bytes a token), and `modron usage` adds a line with the
 total across sessions.
+
+## [review]
+
+The end-of-run review. `review_model` and `[roles] critic` (see above) pick the
+reviewer model; this section picks what kind of review runs. Off by default.
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `independent` | boolean | `false` | A run that changed files ends with ONE fresh-context review by a separate agent. It gets the original task, the full diff of the run (including a pair-mode partner's edits to the working tree) and the text of the spec files the task or diff names (`SPEC.md`, `MIGRATION.md`, ...; 6 KB each, 16 KB in all) plus the doc comment at the top of each changed file. Its tools are `read`, `grep`, `glob` and a `bash` that runs only test, build and read-only commands, so it can run the tests but not change files. It runs on `review_model` (or `[roles] critic`) when set, else on the lead model. Its findings go back to the lead as one message, the lead fixes them and the run continues. While it is on, the same-context self-check at finish is skipped. The review is skipped when the run changed no files or the diff is empty, and it respects the token budget (it needs at least 8k tokens left), the turn cap and the cost cap. Its cost shows in the usage table as `review (model)`. |
+| `max_rounds` | integer | `1` | How many times findings may go back to the lead. Overrides `review_max_rounds`. |
+
+Without `independent`, `review_model` keeps its older meaning: one tool-less
+call on the diff.
 
 ## [verify]
 
@@ -163,6 +186,18 @@ session; put the keys in this file to keep them.
 | `tail_messages` | integer | `6` | Number of most recent messages kept verbatim after compaction. |
 | `summary_max_bytes` | integer | `2048` | Size limit for the summary text. |
 | `bitmap_compaction` | bool | `true` | When `false`, keeps the summary text only and drops the bitmap attachment. |
+
+## [cache]
+
+Anthropic prompt caching. Modron marks the system prompt, the last tool and
+the last one or two conversation turns as cache breakpoints (at most 4 per
+request), so each turn reads the previous turn's prefix from cache. This is
+done in the request body, identically for API-key and subscription sign-in.
+OpenAI-compatible providers are unaffected.
+
+| Key | Type | Default | Effect |
+|---|---|---|---|
+| `ttl` | string | `"5m"` | Cache lifetime on every breakpoint: `"5m"` or `"1h"`. `"1h"` sends `"ttl": "1h"` in `cache_control` (no beta header is added); cache writes cost more than with `"5m"`, so use it for sessions with long pauses between turns. Anything else is a startup error. |
 
 ## [sessions]
 
@@ -247,6 +282,8 @@ Turn it off for one run with `--no-pair`, or for good with `enabled = false`.
 | `partner_max_turns` | integer | 80 | Model turns the partner may take per hand-off (at most 200). |
 | `partner_budget_tokens` | integer | 200000 | Token budget per hand-off (at most 200000). |
 | `persistent` | bool | `true` | The partner keeps its session across hand-offs, so it remembers its own earlier work and gets only the lead's new messages. |
+| `policy` | string | `off` | Delegation policy. `off`: the lead decides alone. `auto`: after a lead turn whose tool output shows at least `auto_min_units` independent units, modron sends the lead ONE short steer (once per run) suggesting a parallel `delegate` batch with a `tasks` list, one task per unit or small group, to the partner, and reminding it to review the partner's diffs against the spec or contracts. Units are counted from the output of that turn: distinct failing test files or modules in a test or build run (cargo, pytest, jest, vitest, go, tsc), or distinct files hit by a search (`grep` tool, or grep or rg in bash); the larger count wins. Nothing is sent after the lead has delegated, or when pair mode is off. |
+| `auto_min_units` | integer | `6` | Independent units at which `policy = "auto"` steers. |
 | `keep_warm` | bool | `true` | When the lead is on Anthropic and a hand-off runs past 4 minutes, send the lead's last request again with `max_tokens: 1` every 4 minutes, so its prompt cache (5-minute lifetime) is still there when the partner reports. Each replay costs about a tenth of the conversation's input price, charged to the lead. |
 | `handoff_context` | `full` or `brief` | `full` | `full` sends the lead's conversation so far with each task (a cheap partner does better with it); `brief` sends only the lead's written brief. |
 

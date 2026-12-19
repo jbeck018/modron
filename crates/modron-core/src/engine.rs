@@ -52,6 +52,47 @@ const MUTATING_TOOLS: [&str; 10] = [
 /// widening the approval gate must not change their behavior.
 const FILE_MUTATING_TOOLS: [&str; 5] = ["bash", "write", "edit", "edit_lines", "verify"];
 
+/// Whether an executed call changed (or may have changed) workspace files:
+/// the write tools always; `bash` only when its result carries a
+/// changed-files section, or it succeeded and its command may write
+/// (`review::bash_may_mutate`). `verify` counts only when it failed.
+fn call_mutates_files(call: &ToolCall, outcome: &ToolOutcome) -> bool {
+    match call.name.as_str() {
+        "write" | "edit" | "edit_lines" => true,
+        // A failing verify leaves the run owing a passing one; a passing
+        // verify (or none at all) changes nothing.
+        "verify" => outcome.is_error,
+        "bash" => {
+            // A command that failed and left no changed-files section did
+            // not get far enough to count (the model's own failing
+            // ad-hoc script must not cancel a passing check).
+            outcome.content.contains("files changed by this command:")
+                || (!outcome.is_error
+                    && call
+                        .arguments
+                        .get("command")
+                        .and_then(|c| c.as_str())
+                        .is_none_or(review::bash_may_mutate))
+        }
+        _ => false,
+    }
+}
+
+/// What became of an intercepted bash command.
+enum Served {
+    /// The file tool ran in its place; this is the bash call's result.
+    Done((ToolOutcome, bool)),
+    /// Refuse with the redirect's message.
+    Refuse,
+    /// Let the command run and prefix its result with a hint line.
+    RunWithHint(&'static str),
+}
+
+const READ_HINT: &str = "served by `read`; prefer the read tool";
+const WRITE_HINT: &str = "served by `write`; prefer the write tool";
+const EDIT_HINT: &str =
+    "ran as written; prefer the `edit` tool for in-place edits (it shows a diff)";
+
 /// Accumulate provider-reported usage into a run total. Counts come from
 /// the provider (possibly hostile or buggy), so every field saturates
 /// instead of wrapping (release) or panicking (debug).
@@ -378,6 +419,44 @@ const REVIEW_DIFF_MAX_BYTES: usize = 60 * 1024;
 const REVIEW_DIFF_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// Cap a diff at [`REVIEW_DIFF_MAX_BYTES`] on a char boundary, with a marker.
+/// Token ceiling for one independent review run, and the least that makes a
+/// review worth starting.
+const INDEPENDENT_REVIEW_MAX_TOKENS: u64 = 150_000;
+const INDEPENDENT_REVIEW_MIN_TOKENS: u64 = 8_000;
+/// Model turns an independent review may take.
+const INDEPENDENT_REVIEW_MAX_TURNS: u32 = 12;
+/// Changed files whose top doc comment goes to the reviewer.
+const INDEPENDENT_REVIEW_DOC_FILES: usize = 12;
+
+/// Read up to `max` bytes of a regular file under `dir`. Never follows a
+/// symlink and refuses any path that leaves `dir`.
+fn read_confined_text(dir: &std::path::Path, rel: &str, max: usize) -> Option<String> {
+    use std::io::Read as _;
+    if rel.is_empty() || rel.starts_with('/') || rel.split('/').any(|p| p == "..") {
+        return None;
+    }
+    let path = dir.join(rel);
+    let meta = std::fs::symlink_metadata(&path).ok()?;
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    let inside = path
+        .canonicalize()
+        .ok()
+        .zip(dir.canonicalize().ok())
+        .is_some_and(|(p, d)| p.starts_with(d));
+    if !inside {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(&path)
+        .ok()?
+        .take(max as u64)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    String::from_utf8(bytes).ok()
+}
+
 fn truncate_review_diff(mut text: String) -> String {
     if text.len() <= REVIEW_DIFF_MAX_BYTES {
         return text;
@@ -610,6 +689,12 @@ struct RunLoopState {
     /// `mutated_this_run` (the finish gate's pending-verification flag) it
     /// is never cleared: the reviewer pass keys off it.
     ran_file_mutation: bool,
+    /// A `delegate` call ran this run (pair mode partner work). Its edits
+    /// land in the same working tree, so the end-of-run independent review
+    /// sees them in the diff and counts them as changed files.
+    delegated_work: bool,
+    /// The one delegation steer (`[pair] policy = "auto"`) has been sent.
+    delegation_steered: bool,
     /// Whether a passing test/check/build bash command ran after the last
     /// file mutation this run. The self-check turn is skipped then: the
     /// model already showed its evidence.
@@ -725,6 +810,8 @@ impl RunLoopState {
             run_tier_override: None,
             last_dispatch_ended_with_passing_verify: false,
             ran_file_mutation: false,
+            delegated_work: false,
+            delegation_steered: false,
             run_facts: review::RunFacts::default(),
             passing_check_since_mutation: false,
             review_feedback_rounds: 0,
@@ -1642,30 +1729,42 @@ impl Engine {
         // A mutating call arms the finish gate only once it actually ran
         // (A5): a call refused by deny/approval, vetoed by a hook, or
         // stopped at the checkpoint never touched the workspace, so it
-        // must not make the run owe verification.
+        // must not make the run owe verification. A bash call mutates only
+        // when it may write (see `call_mutates_files`); reads and test runs
+        // never arm the gate.
         if tool_calls
             .iter()
             .zip(&dispatched)
-            .any(|(c, (_, ran))| *ran && FILE_MUTATING_TOOLS.contains(&c.name.as_str()))
+            .any(|(c, (o, ran))| *ran && call_mutates_files(c, o))
         {
             state.mutated_this_run = true;
             state.ran_file_mutation = true;
         }
         // Claim-check facts (H4b): bash commands that actually ran, and the
-        // outcome of each verify call that actually ran.
+        // outcome of each verify call that actually ran. The passing-check
+        // flag follows the call order: a mutation clears it, a passing
+        // check sets it, a failing check clears it; a failing ad-hoc
+        // command changes nothing.
         for (call, (outcome, ran)) in tool_calls.iter().zip(&dispatched) {
             if !*ran {
                 continue;
             }
-            if FILE_MUTATING_TOOLS.contains(&call.name.as_str()) {
+            if call.name == "delegate" && !outcome.is_error {
+                state.delegated_work = true;
+            }
+            if call_mutates_files(call, outcome) {
                 state.passing_check_since_mutation = false;
             }
             match call.name.as_str() {
                 "bash" => {
                     if let Some(command) = call.arguments.get("command").and_then(|c| c.as_str()) {
                         state.run_facts.commands.push(command.to_string());
-                        if !outcome.is_error && review::is_verification_command(command) {
-                            state.passing_check_since_mutation = true;
+                        if review::is_verification_command(command) {
+                            state.passing_check_since_mutation = review::verification_passed(
+                                command,
+                                &outcome.content,
+                                outcome.is_error,
+                            );
                         }
                     }
                 }
@@ -1748,6 +1847,61 @@ impl Engine {
                 .push(Message::tool_result(call.id.clone(), outcome));
             state.tool_calls_executed += 1;
         }
+        self.steer_toward_delegation(session_id, tool_calls, &outcomes, state)
+            .await?;
+        Ok(())
+    }
+
+    /// `[pair] policy = "auto"`: once per run, when this turn's tool output
+    /// shows enough independent units, append one user message suggesting a
+    /// parallel `delegate` batch. Silent outside pair mode (no policy, or no
+    /// `delegate` tool), after the lead has already delegated, and after the
+    /// first steer.
+    async fn steer_toward_delegation(
+        &self,
+        session_id: SessionId,
+        tool_calls: &[ToolCall],
+        outcomes: &[ToolOutcome],
+        state: &mut RunLoopState,
+    ) -> Result<()> {
+        let Some(policy) = self.config.delegation_policy.as_ref() else {
+            return Ok(());
+        };
+        if state.delegation_steered || state.delegated_work || self.tools.get("delegate").is_none()
+        {
+            return Ok(());
+        }
+        let observations: Vec<crate::delegation::Observation<'_>> = tool_calls
+            .iter()
+            .zip(outcomes)
+            .map(|(call, outcome)| crate::delegation::Observation {
+                tool: call.name.as_str(),
+                command: call.arguments.get("command").and_then(|c| c.as_str()),
+                output: outcome.content.as_str(),
+            })
+            .collect();
+        let signals = crate::delegation::extract_signals(&observations);
+        let Some(text) =
+            crate::delegation::steer_message(&signals, policy.min_units, &policy.agent)
+        else {
+            return Ok(());
+        };
+        state.delegation_steered = true;
+        tracing::info!(
+            units = signals.units(),
+            "delegation policy: steering the lead toward a batch"
+        );
+        let message = Message::user(text);
+        self.store
+            .append(
+                session_id,
+                &SessionEvent::Message {
+                    parent_id: None,
+                    message: message.clone(),
+                },
+            )
+            .await?;
+        state.transcript.push(message);
         Ok(())
     }
 
@@ -2463,9 +2617,32 @@ impl Engine {
 
         // Plain file IO through the shell is pointed at the file tools,
         // before any approval prompt: their diffs are what the user reviews.
+        // A redirect costs no turn: plain reads and heredoc writes are
+        // served through the file tool itself, and an in-place edit runs
+        // (outside Ask mode) with a hint appended to its result.
+        let mut hint: Option<&'static str> = None;
         if !user_typed && call.name == "bash" {
             if let Some(redirect) = self.bash_interception(&call.arguments) {
-                return (ToolOutcome::err(redirect.message()), false);
+                match self.serve_redirect(session_id, call, ctx, redirect).await {
+                    Served::Done(result) => return result,
+                    Served::Refuse => return (ToolOutcome::err(redirect.message()), false),
+                    Served::RunWithHint(line) => hint = Some(line),
+                }
+            }
+        }
+
+        // Pre-action shell checks (`[tools] preflight`): a command that
+        // cannot work is refused before any approval prompt, with one line.
+        if !user_typed && call.name == "bash" && self.config.shell_preflight {
+            if let Some(command) = call.arguments.get("command").and_then(|c| c.as_str()) {
+                if let Some(reason) =
+                    crate::bash_preflight::preflight(command, &self.config.working_dir)
+                {
+                    return (
+                        ToolOutcome::err(format!("refused before running (preflight): {reason}")),
+                        false,
+                    );
+                }
             }
         }
 
@@ -2514,11 +2691,91 @@ impl Engine {
 
         // From here the tool runs, whatever it returns: a bash call that
         // wrote before failing has still mutated the workspace.
-        let outcome = match tool.execute(call.arguments.clone(), ctx).await {
+        let mut outcome = match tool.execute(call.arguments.clone(), ctx).await {
             Ok(outcome) => outcome,
             Err(err) => ToolOutcome::err(format!("tool `{}` failed to run: {err}", call.name)),
         };
+        if let Some(line) = hint {
+            outcome.content = format!("{line}\n{}", outcome.content);
+        }
         (outcome, true)
+    }
+
+    /// Carry out an intercepted bash command through the file tool the
+    /// model should have used, so the redirect costs no extra turn.
+    async fn serve_redirect(
+        &self,
+        session_id: SessionId,
+        call: &ToolCall,
+        ctx: &ToolCtx,
+        redirect: crate::bash_intercept::Redirect,
+    ) -> Served {
+        use crate::bash_intercept::{read_requests, write_payload, Redirect};
+        let Some(command) = call.arguments.get("command").and_then(|c| c.as_str()) else {
+            return Served::Refuse;
+        };
+        let wd = Some(self.config.working_dir.as_path());
+        let sub = |name: &str, arguments: serde_json::Value| ToolCall {
+            id: format!("{}-{name}", call.id),
+            name: name.to_string(),
+            arguments,
+        };
+        match redirect {
+            Redirect::Read => {
+                let Some(requests) = read_requests(command, wd) else {
+                    // `tail`, `head -c`: no exact `read` equivalent.
+                    return Served::RunWithHint(READ_HINT);
+                };
+                let many = requests.len() > 1;
+                let (mut parts, mut is_error, mut ran) = (Vec::new(), false, false);
+                for request in &requests {
+                    let mut args = serde_json::json!({ "path": request.path });
+                    if let Some(limit) = request.limit {
+                        args["limit"] = serde_json::json!(limit);
+                    }
+                    let (outcome, did_run) =
+                        Box::pin(self.execute_tool(session_id, &sub("read", args), ctx, false))
+                            .await;
+                    is_error |= outcome.is_error;
+                    ran |= did_run;
+                    parts.push(if many {
+                        format!("==> {} <==\n{}", request.path, outcome.content)
+                    } else {
+                        outcome.content
+                    });
+                }
+                let content = format!("{READ_HINT}\n{}", parts.join("\n"));
+                let outcome = if is_error {
+                    ToolOutcome::err(content)
+                } else {
+                    ToolOutcome::ok(content)
+                };
+                Served::Done((outcome, ran))
+            }
+            Redirect::Write => {
+                let Some((path, content)) = write_payload(command, wd) else {
+                    return Served::Refuse;
+                };
+                let args = serde_json::json!({
+                    "path": path, "content": content, "overwrite": true
+                });
+                let (mut outcome, ran) =
+                    Box::pin(self.execute_tool(session_id, &sub("write", args), ctx, false)).await;
+                // A refusal (read gate, approval) is returned as it is.
+                if ran && !outcome.is_error {
+                    outcome.content = format!("{WRITE_HINT}\n{}", outcome.content);
+                }
+                Served::Done((outcome, ran))
+            }
+            Redirect::Edit => {
+                // Ask mode keeps the refusal: the user should see a diff in
+                // the approval. Elsewhere bash reports the changed files.
+                match self.admission_for_call(&call.name, &call.arguments) {
+                    Admission::Run => Served::RunWithHint(EDIT_HINT),
+                    _ => Served::Refuse,
+                }
+            }
+        }
     }
 
     /// Run one user-issued `!command` (or private `!!command`) in the
@@ -2663,6 +2920,11 @@ impl Engine {
             if !self.config.self_check_on_finish || state.self_check_sent {
                 return Ok(false);
             }
+            // An independent review replaces the same-context self-check
+            // (one fresh reviewer beats the author re-reading its own work).
+            if self.config.review_independent {
+                return Ok(false);
+            }
             // A passing test/check/build command ran after the last
             // mutation: the model already verified, so the forced
             // checklist turn would only repeat the work.
@@ -2789,7 +3051,20 @@ impl Engine {
             .config
             .reviewer
             .clone()
-            .or_else(|| self.critic_reviewer(task));
+            .or_else(|| self.critic_reviewer(task))
+            .or_else(|| {
+                // `[review] independent` with no reviewer model: the lead
+                // model reviews (empty model = the parent's routing).
+                self.config
+                    .review_independent
+                    .then(crate::ReviewerConfig::default)
+            })
+            .map(|mut r| {
+                if let Some(rounds) = self.config.review_max_rounds {
+                    r.max_rounds = rounds;
+                }
+                r
+            });
         let Some(reviewer) = reviewer else {
             self.record_claims_only(session_id, claims).await?;
             return Ok(false);
@@ -2914,7 +3189,9 @@ impl Engine {
         reviewer: &crate::ReviewerConfig,
     ) -> Result<Option<ReviewedDiff>> {
         // Build phase only, and only after a file-mutating tool actually ran.
-        if self.config.phase != Phase::Build || !state.ran_file_mutation {
+        let changed_files =
+            state.ran_file_mutation || (self.config.review_independent && state.delegated_work);
+        if self.config.phase != Phase::Build || !changed_files {
             return Ok(None);
         }
         // The finish gate gave up with verification still failing: the
@@ -2940,6 +3217,12 @@ impl Engine {
         let Some(diff) = self.collect_review_diff().await else {
             return Ok(Some(ReviewedDiff::skipped(model)));
         };
+
+        if self.config.review_independent {
+            return self
+                .run_independent_reviewer(session_id, task, state, reviewer, &diff)
+                .await;
+        }
 
         // Provider resolution mirrors the escalation turn: the reviewer model's
         // provider (explicit, catalog, else the selector's), the model swapped
@@ -3036,6 +3319,143 @@ impl Engine {
             findings,
             model,
         }))
+    }
+
+    /// Independent review (`[review] independent`): one fresh-context child
+    /// run that sees the task, the full diff and the spec files, with
+    /// read-only tools and a test-only bash. Its usage joins the run totals
+    /// under `review (model)`. Every failure records `Skipped`.
+    async fn run_independent_reviewer(
+        &self,
+        session_id: SessionId,
+        task: &str,
+        state: &mut RunLoopState,
+        reviewer: &crate::ReviewerConfig,
+        diff: &str,
+    ) -> Result<Option<ReviewedDiff>> {
+        // Tokens left in the run's budget; a review must fit in what remains.
+        let remaining = self
+            .config
+            .max_total_tokens
+            .saturating_sub(state.total.total());
+        let budget = remaining.min(INDEPENDENT_REVIEW_MAX_TOKENS);
+        let label_model = if reviewer.model.is_empty() {
+            self.selector
+                .select(&SelectRequest {
+                    task: task.to_string(),
+                    action: ActionKind::Chat,
+                    context_tokens: 1_000,
+                    budget_remaining_usd: None,
+                })
+                .model
+        } else {
+            model_part(&reviewer.model).to_string()
+        };
+        if budget < INDEPENDENT_REVIEW_MIN_TOKENS {
+            tracing::warn!(
+                remaining,
+                "independent review skipped: token budget nearly spent"
+            );
+            return Ok(Some(ReviewedDiff::skipped(label_model)));
+        }
+
+        // Persona: the reviewer's system prompt and, when a review model is
+        // set, its provider and wire model.
+        let mut persona = crate::PersonaSpec {
+            system: Some(review::INDEPENDENT_REVIEWER_SYSTEM.to_string()),
+            max_turns: Some(INDEPENDENT_REVIEW_MAX_TURNS),
+            ..crate::PersonaSpec::default()
+        };
+        if !reviewer.model.is_empty() {
+            let base = self.selector.select(&SelectRequest {
+                task: task.to_string(),
+                action: ActionKind::Chat,
+                context_tokens: 1_000,
+                budget_remaining_usd: None,
+            });
+            let Some((provider_id, wire)) = self.resolve_model_ref(&reviewer.model, &base.provider)
+            else {
+                return Ok(Some(ReviewedDiff::skipped(label_model)));
+            };
+            persona.model = Some(wire);
+            persona.provider = Some(provider_id);
+        }
+
+        let specs = self.collect_spec_docs(task, diff);
+        let prompt =
+            review::build_independent_prompt(task, diff, &review::render_spec_context(&specs));
+        tracing::info!(model = %label_model, "review turn: independent reviewer (fresh context)");
+        // Boxed: the review child runs a whole engine loop (a recursive future).
+        let child = Box::pin(crate::subagent::review_child(
+            self, &prompt, &persona, budget,
+        ));
+        let report = match child.await {
+            Ok(report) if !report.killed => report,
+            Ok(_) | Err(_) => {
+                tracing::warn!("independent review failed; review skipped");
+                return Ok(Some(ReviewedDiff::skipped(label_model)));
+            }
+        };
+
+        let model = if report.model.is_empty() {
+            label_model
+        } else {
+            report.model.clone()
+        };
+        let usage = report.usage;
+        state.turns += 1;
+        state.governor.feed_turn(usage);
+        add_usage(&mut state.total, &usage);
+        state.spend_usd += report.spend_usd;
+        self.store
+            .append(
+                session_id,
+                &SessionEvent::Usage {
+                    model: format!("review ({model})"),
+                    usage,
+                },
+            )
+            .await?;
+        if !state.models_used.contains(&model) {
+            state.models_used.push(model.clone());
+        }
+        let (verdict, findings) = review::parse_independent_review(&report.brief);
+        Ok(Some(ReviewedDiff {
+            verdict,
+            findings,
+            model,
+        }))
+    }
+
+    /// Spec and contract texts for the independent reviewer: files the task
+    /// or the diff names (`SPEC.md`, `MIGRATION.md`), then the doc comment at
+    /// the top of each changed file. Paths are confined to the working
+    /// directory, symlinks are not followed, and the total is capped.
+    fn collect_spec_docs(&self, task: &str, diff: &str) -> Vec<review::SpecDoc> {
+        let dir = &self.config.working_dir;
+        let changed = review::changed_paths(diff);
+        let mut docs = Vec::new();
+        for path in review::referenced_spec_paths(task, diff) {
+            // A changed doc is already in the diff.
+            if changed.contains(&path) {
+                continue;
+            }
+            if let Some(text) = read_confined_text(dir, &path, review::SPEC_DOC_MAX_BYTES) {
+                docs.push(review::SpecDoc { path, text });
+            }
+        }
+        for path in changed.iter().take(INDEPENDENT_REVIEW_DOC_FILES) {
+            if let Some(text) = read_confined_text(dir, path, 8 * review::SPEC_DOC_MAX_BYTES) {
+                let head = review::top_doc_comment(&text, 1_500);
+                if !head.is_empty() {
+                    docs.push(review::SpecDoc {
+                        path: format!("{path} (top doc comment)"),
+                        text: head,
+                    });
+                }
+            }
+        }
+        docs
     }
 
     /// Append one `Review` event (H4a).
@@ -5673,32 +6093,44 @@ mod tests {
         outcome
     }
 
-    /// What the model sees for a bash `command` with `interceptor` on or off
-    /// and the named file tools registered.
-    async fn bash_result(
+    /// A tool that records its arguments under a fixed name.
+    struct RecordingTool {
+        name: &'static str,
+        log: Arc<std::sync::Mutex<Vec<(String, serde_json::Value)>>>,
+    }
+    #[async_trait]
+    impl Tool for RecordingTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: self.name.into(),
+                description: "recording tool".into(),
+                parameters: json!({"type": "object"}),
+            }
+        }
+        async fn execute(&self, args: serde_json::Value, _ctx: &ToolCtx) -> Result<ToolOutcome> {
+            self.log.lock().unwrap().push((self.name.to_string(), args));
+            Ok(ToolOutcome::ok(format!("{} result", self.name)))
+        }
+    }
+
+    type ToolLog = Arc<std::sync::Mutex<Vec<(String, serde_json::Value)>>>;
+
+    /// What the model sees for a bash `command` under `config` with the named
+    /// file tools registered, and the calls the tools received.
+    async fn bash_served(
         command: &str,
-        interceptor: bool,
+        config: EngineConfig,
         tools: &[&'static str],
-    ) -> (ToolOutcome, bool) {
-        let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let mut registered: Vec<Arc<dyn Tool>> = vec![Arc::new(CountingTool {
-            name: "bash",
-            runs: Arc::clone(&runs),
-        })];
-        for name in tools {
-            registered.push(Arc::new(CountingTool {
+    ) -> (ToolOutcome, bool, ToolLog) {
+        let log: ToolLog = Arc::default();
+        let mut registered: Vec<Arc<dyn Tool>> = Vec::new();
+        for name in tools.iter().chain(&["bash"]) {
+            registered.push(Arc::new(RecordingTool {
                 name,
-                runs: Arc::clone(&runs),
+                log: Arc::clone(&log),
             }));
         }
-        let engine = engine_over(
-            Vec::new(),
-            EngineConfig {
-                bash_interceptor: interceptor,
-                ..approve_all_config()
-            },
-            registered,
-        );
+        let engine = engine_over(Vec::new(), config, registered);
         let call = ToolCall {
             id: "c1".into(),
             name: "bash".into(),
@@ -5710,21 +6142,167 @@ mod tests {
             engine: None,
             session_id: None,
         };
-        engine
-            .execute_tool(SessionId::new_v4(), &call, &ctx, false)
-            .await
+        let session = engine.store.create_session("t").await.unwrap().id;
+        let (out, ran) = engine.execute_tool(session, &call, &ctx, false).await;
+        (out, ran, log)
+    }
+
+    fn ask_config(approve: bool) -> EngineConfig {
+        let approver: Arc<crate::Approver> = Arc::new(move |_ask: &crate::ApprovalAsk<'_>| approve);
+        EngineConfig {
+            approver: Some(approver),
+            ..EngineConfig::default()
+        }
+    }
+
+    /// What the model sees for a bash `command` with `interceptor` on or off
+    /// and the named file tools registered.
+    async fn bash_result(
+        command: &str,
+        interceptor: bool,
+        tools: &[&'static str],
+    ) -> (ToolOutcome, bool) {
+        let config = EngineConfig {
+            bash_interceptor: interceptor,
+            ..approve_all_config()
+        };
+        let (out, ran, log) = bash_served(command, config, tools).await;
+        // `ran` here means: the bash tool itself executed.
+        let bash_ran = log.lock().unwrap().iter().any(|(n, _)| n == "bash");
+        let _ = ran;
+        (out, bash_ran)
     }
 
     #[tokio::test]
-    async fn the_interceptor_points_plain_file_io_at_the_file_tools() {
+    async fn a_plain_read_is_served_by_the_read_tool() {
         let all = ["read", "edit", "write"];
-        let (out, ran) = bash_result("cat > src/duration.js <<'E'\nx\nE", true, &all).await;
+        let (out, ran, log) = bash_served("cat src/a.js", approve_all_config(), &all).await;
+        assert!(ran && !out.is_error, "{out:?}");
+        assert_eq!(out.content, format!("{READ_HINT}\nread result"));
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec![("read".to_string(), json!({"path": "src/a.js"}))]
+        );
+        // head -n N becomes a limit; several files are each served.
+        let (out, _, log) = bash_served("head -n 3 a.js", approve_all_config(), &all).await;
+        assert!(out.content.starts_with(READ_HINT));
+        assert_eq!(
+            log.lock().unwrap()[0].1,
+            json!({"path": "a.js", "limit": 3})
+        );
+        let (out, _, log) = bash_served("cat a.js b.js", approve_all_config(), &all).await;
+        assert_eq!(log.lock().unwrap().len(), 2);
+        assert!(out.content.contains("==> a.js <==\nread result"));
+        assert!(out.content.contains("==> b.js <==\nread result"));
+    }
+
+    #[tokio::test]
+    async fn one_turn_with_a_read_and_a_command_runs_both() {
+        let log: ToolLog = Arc::default();
+        let tools: Vec<Arc<dyn Tool>> = ["read", "bash"]
+            .into_iter()
+            .map(|name| {
+                Arc::new(RecordingTool {
+                    name,
+                    log: Arc::clone(&log),
+                }) as Arc<dyn Tool>
+            })
+            .collect();
+        let batch = TurnResponse {
+            tool_calls: vec![
+                ToolCall {
+                    id: "r".into(),
+                    name: "read".into(),
+                    arguments: json!({"path": "a.go"}),
+                },
+                ToolCall {
+                    id: "t".into(),
+                    name: "bash".into(),
+                    arguments: json!({"command": "go test ./..."}),
+                },
+            ],
+            ..call("read")
+        };
+        let engine = engine_over(vec![batch, text("done")], approve_all_config(), tools);
+        let summary = engine.run_task("look and test").await.unwrap();
+        assert_eq!(summary.turns, 2, "one tool turn, one answer");
+        let names: Vec<String> = log.lock().unwrap().iter().map(|(n, _)| n.clone()).collect();
+        assert_eq!(names, ["read", "bash"]);
+    }
+
+    #[tokio::test]
+    async fn a_tail_runs_in_bash_with_a_hint() {
+        let all = ["read", "edit", "write"];
+        let (out, ran, log) = bash_served("tail -n 5 log.txt", approve_all_config(), &all).await;
+        assert!(ran);
+        assert_eq!(out.content, format!("{READ_HINT}\nbash result"));
+        assert_eq!(log.lock().unwrap()[0].0, "bash");
+    }
+
+    #[tokio::test]
+    async fn a_heredoc_write_goes_through_the_write_tool() {
+        let all = ["read", "edit", "write"];
+        let (out, ran, log) = bash_served(
+            "cat > src/a.js <<'E'\nx = 1;\nE",
+            approve_all_config(),
+            &all,
+        )
+        .await;
+        assert!(ran && !out.is_error, "{out:?}");
+        assert_eq!(out.content, format!("{WRITE_HINT}\nwrite result"));
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec![(
+                "write".to_string(),
+                json!({"path": "src/a.js", "content": "x = 1;\n", "overwrite": true})
+            )]
+        );
+        // A write the shell would expand is refused as before.
+        let (out, ran, log) =
+            bash_served("cat > a.js <<EOF\n$HOME\nEOF", approve_all_config(), &all).await;
+        assert!(out.is_error && !ran && out.content.contains("`write`"));
+        assert!(log.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_served_write_keeps_the_approval_semantics_of_write() {
+        let all = ["read", "edit", "write"];
+        let cmd = "echo hi > a.txt";
+        // Ask mode, approver says no: the write tool's refusal comes back.
+        let (out, ran, log) = bash_served(cmd, ask_config(false), &all).await;
         assert!(out.is_error && !ran, "{out:?}");
-        assert!(out.content.contains("`write`"), "{}", out.content);
-        let (out, ran) = bash_result("sed -i 's/a/b/' src/a.js", true, &all).await;
-        assert!(!ran && out.content.contains("`edit`"), "{}", out.content);
-        let (out, ran) = bash_result("cat src/a.js", true, &all).await;
-        assert!(!ran && out.content.contains("`read`"), "{}", out.content);
+        assert!(log.lock().unwrap().is_empty());
+        // Approved: the write runs.
+        let (out, ran, log) = bash_served(cmd, ask_config(true), &all).await;
+        assert!(ran && !out.is_error);
+        assert_eq!(log.lock().unwrap()[0].0, "write");
+    }
+
+    #[tokio::test]
+    async fn an_in_place_edit_is_refused_in_ask_mode_and_runs_elsewhere() {
+        let all = ["read", "edit", "write"];
+        let cmd = "sed -i 's/a/b/' src/a.js";
+        let (out, ran, log) = bash_served(cmd, ask_config(true), &all).await;
+        assert!(
+            out.is_error && !ran && out.content.contains("`edit`"),
+            "{out:?}"
+        );
+        assert!(log.lock().unwrap().is_empty());
+        let (out, ran, log) = bash_served(cmd, approve_all_config(), &all).await;
+        assert!(ran && !out.is_error);
+        assert_eq!(out.content, format!("{EDIT_HINT}\nbash result"));
+        assert_eq!(log.lock().unwrap()[0].0, "bash");
+    }
+
+    #[tokio::test]
+    async fn a_served_write_arms_the_finish_gate_only_when_it_ran() {
+        let call = ToolCall {
+            id: "c".into(),
+            name: "bash".into(),
+            arguments: json!({"command": "echo hi > a.txt"}),
+        };
+        assert!(call_mutates_files(&call, &ToolOutcome::ok("served")));
+        assert!(!call_mutates_files(&call, &ToolOutcome::err("denied")));
     }
 
     #[tokio::test]
@@ -5738,6 +6316,36 @@ mod tests {
             let (_, ran) = bash_result(command, true, &all).await;
             assert!(ran, "{command} must run");
         }
+    }
+
+    #[tokio::test]
+    async fn preflight_refuses_a_command_that_cannot_work_and_runs_the_rest() {
+        let on = || EngineConfig {
+            shell_preflight: true,
+            ..approve_all_config()
+        };
+        // A syntax error: refused with one line, the tool never runs.
+        let (out, ran, log) = bash_served("if true; then echo x", on(), &[]).await;
+        assert!(out.is_error && !ran, "{out:?}");
+        assert!(out
+            .content
+            .starts_with("refused before running (preflight): shell syntax error"));
+        assert_eq!(out.content.lines().count(), 1, "{}", out.content);
+        assert!(log.lock().unwrap().is_empty());
+        // A program that is nowhere.
+        let (out, ran, _) = bash_served("zzz-no-such-program-qq --x", on(), &[]).await;
+        assert!(out.is_error && !ran);
+        assert!(out
+            .content
+            .contains("command not found: zzz-no-such-program-qq"));
+        // A usual command runs.
+        let (out, ran, log) = bash_served("echo hi && ls | head -1", on(), &[]).await;
+        assert!(ran && !out.is_error, "{out:?}");
+        assert_eq!(log.lock().unwrap().len(), 1);
+        // Off (the default): even the broken command reaches the tool.
+        let (_, ran, log) = bash_served("zzz-no-such-program-qq", approve_all_config(), &[]).await;
+        assert!(ran);
+        assert_eq!(log.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]
@@ -5936,8 +6544,20 @@ mod tests {
                 parameters: json!({"type": "object"}),
             }
         }
-        async fn execute(&self, _args: serde_json::Value, _ctx: &ToolCtx) -> Result<ToolOutcome> {
-            Ok(if self.0 {
+        async fn execute(&self, args: serde_json::Value, _ctx: &ToolCtx) -> Result<ToolOutcome> {
+            // A command naming `FAILING` fails whatever the switch says.
+            let failing = args
+                .get("command")
+                .and_then(|c| c.as_str())
+                .is_some_and(|c| c.contains("FAILING"));
+            let command = args.get("command").and_then(|c| c.as_str()).unwrap_or("");
+            // A compound line whose tests pass but whose last segment exits 1.
+            if command.contains("SUMMARYOK") {
+                return Ok(ToolOutcome::err(
+                    "test result: ok. 3 passed; 0 failed; 0 ignored\nexit code: 1",
+                ));
+            }
+            Ok(if self.0 && !failing {
                 ToolOutcome::ok("ok\nexit code: 0")
             } else {
                 ToolOutcome::err("boom\nexit code: 1")
@@ -6036,6 +6656,93 @@ mod tests {
         )
         .await;
         assert_eq!(unrelated, 4, "ls is not a check");
+    }
+
+    #[tokio::test]
+    async fn reads_and_test_runs_alone_never_arm_the_finish_gate() {
+        let requests = self_check_requests(
+            vec![
+                bash_call("b1", "cat main.go"),
+                bash_call("b2", "go test ./... 2>&1 | tail -20"),
+                text("cannot be done"),
+            ],
+            true,
+        )
+        .await;
+        assert_eq!(requests, 3, "no mutation: no self-check turn");
+    }
+
+    #[tokio::test]
+    async fn a_bash_that_may_write_still_arms_the_finish_gate() {
+        let requests = self_check_requests(
+            vec![bash_call("b1", "python gen.py"), text("done"), text("ok")],
+            true,
+        )
+        .await;
+        assert_eq!(requests, 3, "a script may have written files: self-check");
+    }
+
+    #[tokio::test]
+    async fn a_later_failing_adhoc_command_keeps_the_passing_check() {
+        let requests = self_check_requests(
+            vec![
+                call("write"),
+                bash_call("b1", "npm test"),
+                bash_call("b2", "python adhoc.py FAILING"),
+                text("done"),
+            ],
+            true,
+        )
+        .await;
+        assert_eq!(requests, 4, "write, test, failing script, answer: skip");
+    }
+
+    #[tokio::test]
+    async fn a_later_failing_non_check_reader_keeps_the_passing_check() {
+        let requests = self_check_requests(
+            vec![
+                call("write"),
+                bash_call("b1", "npm test"),
+                bash_call("b2", "grep FAILING log.txt"),
+                text("done"),
+            ],
+            true,
+        )
+        .await;
+        assert_eq!(requests, 4, "write, test, failing grep, answer: skip");
+    }
+
+    #[tokio::test]
+    async fn a_compound_check_whose_tests_passed_skips_the_self_check() {
+        let requests = self_check_requests(
+            vec![
+                call("write"),
+                bash_call(
+                    "b1",
+                    "cargo test 2>&1 | tail -30; grep -rn raw src # SUMMARYOK",
+                ),
+                text("done"),
+            ],
+            true,
+        )
+        .await;
+        assert_eq!(requests, 3, "write, compound test, answer: skip");
+    }
+
+    #[tokio::test]
+    async fn a_later_failing_check_cancels_the_passing_check() {
+        let requests = self_check_requests(
+            vec![
+                call("write"),
+                bash_call("b1", "npm test"),
+                bash_call("b2", "cargo test FAILING"),
+                text("done"),
+                text("ok"),
+            ],
+            true,
+        )
+        .await;
+        assert_eq!(requests, 5, "the last check failed: self-check runs");
     }
 
     #[tokio::test]
@@ -6994,6 +7701,494 @@ mod review_pass_tests {
             SessionEvent::Usage { model, usage: u } if model == "rev-model" && u.input_tokens == 100
         )));
         assert!(summary.models_used.contains(&"rev-model".to_string()));
+    }
+
+    // ---- Independent review (`[review] independent`) ---------------------
+
+    /// A tool that records each call's arguments and answers "ok".
+    struct Recording {
+        name: &'static str,
+        calls: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    #[async_trait]
+    impl Tool for Recording {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: self.name.into(),
+                description: "test tool".into(),
+                parameters: serde_json::json!({"type": "object"}),
+            }
+        }
+        async fn execute(&self, args: serde_json::Value, _ctx: &ToolCtx) -> Result<ToolOutcome> {
+            self.calls.lock().unwrap().push(args.to_string());
+            Ok(ToolOutcome::ok("ran"))
+        }
+    }
+
+    struct Independent {
+        h: Harness,
+        bash_calls: Arc<std::sync::Mutex<Vec<String>>>,
+        dir: tempfile::TempDir,
+    }
+
+    fn independent(
+        script: Vec<TurnResponse>,
+        tweak: impl FnOnce(&mut EngineConfig),
+        diff: Option<&str>,
+    ) -> Independent {
+        let dir = tempfile::tempdir().unwrap();
+        let bash_calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(ReviewWriteTool));
+        registry.register(Arc::new(Recording {
+            name: "bash",
+            calls: Arc::clone(&bash_calls),
+        }));
+        registry.register(Arc::new(Recording {
+            name: "read",
+            calls: Default::default(),
+        }));
+        registry.register(Arc::new(Recording {
+            name: "delegate",
+            calls: Default::default(),
+        }));
+        let mock = Arc::new(MockProvider::with_script(script));
+        let mut providers: HashMap<String, Arc<dyn ModelProvider>> = HashMap::new();
+        providers.insert("mock".into(), Arc::clone(&mock) as Arc<dyn ModelProvider>);
+        let store = Arc::new(InMemoryStore::default());
+        let diff = diff.map(String::from);
+        let source = Arc::new(move || diff.clone()) as Arc<ReviewDiffSource>;
+        let mut config = EngineConfig {
+            working_dir: dir.path().to_path_buf(),
+            approvals: ApprovalPolicy {
+                mode: ApprovalMode::ApproveAll,
+                ..ApprovalPolicy::default()
+            },
+            review_independent: true,
+            self_check_on_finish: true,
+            review_diff_source: Some(source),
+            ..EngineConfig::default()
+        };
+        tweak(&mut config);
+        let engine = Engine {
+            selector: Arc::new(StaticSelector::new("lead-model", "mock")),
+            providers,
+            tools: Arc::new(registry),
+            store: Arc::clone(&store) as Arc<dyn SessionStore>,
+            config,
+        };
+        Independent {
+            h: Harness {
+                engine,
+                mock,
+                store,
+            },
+            bash_calls,
+            dir,
+        }
+    }
+
+    fn bash_call(command: &str) -> TurnResponse {
+        TurnResponse {
+            tool_calls: vec![ToolCall {
+                id: format!("b-{command}"),
+                name: "bash".into(),
+                arguments: serde_json::json!({ "command": command }),
+            }],
+            stop_reason: StopReason::ToolUse,
+            ..reply("")
+        }
+    }
+
+    #[tokio::test]
+    async fn independent_review_runs_fresh_with_task_diff_and_spec_text() {
+        let i = independent(
+            vec![
+                write_call(),
+                reply("done"),
+                reply("VERDICT: PASS\nno findings"),
+            ],
+            |_| {},
+            Some(DIFF),
+        );
+        std::fs::write(i.dir.path().join("SPEC.md"), "RULE: always clamp to 100").unwrap();
+        let summary = i.h.engine.run_task("add x per SPEC.md").await.unwrap();
+        assert_eq!(summary.answer, "done");
+        let requests = i.h.mock.requests();
+        assert_eq!(
+            requests.len(),
+            3,
+            "main, main, one review run, and no same-context self-check"
+        );
+        let review = requests.last().unwrap();
+        assert!(review
+            .system
+            .starts_with(crate::review::INDEPENDENT_REVIEWER_SYSTEM));
+        assert_eq!(review.model, "lead-model", "the lead model reviews");
+        assert_eq!(review.messages.len(), 1, "fresh context: one message");
+        let prompt = &review.messages[0].content;
+        assert!(prompt.contains("add x per SPEC.md"));
+        assert!(prompt.contains("+let x = 1;"));
+        assert!(prompt.contains("RULE: always clamp to 100"), "{prompt}");
+        let mut names: Vec<_> = review.tools.iter().map(|t| t.name.clone()).collect();
+        names.sort();
+        assert_eq!(names, vec!["bash", "read"], "no write, no delegate");
+        let found = reviews(&i.h, summary.session_id).await;
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].0, ReviewVerdict::Pass);
+    }
+
+    #[tokio::test]
+    async fn independent_review_uses_the_review_model_and_reports_its_usage() {
+        let usage = Usage {
+            input_tokens: 400,
+            output_tokens: 20,
+            cached_input_tokens: 0,
+        };
+        let i = independent(
+            vec![
+                write_call(),
+                reply("done"),
+                reply_with_usage("VERDICT: PASS", usage),
+            ],
+            |c| {
+                c.reviewer = Some(ReviewerConfig {
+                    model: "rev-model".into(),
+                    max_rounds: 1,
+                })
+            },
+            Some(DIFF),
+        );
+        let summary = i.h.engine.run_task("add x").await.unwrap();
+        assert_eq!(i.h.mock.requests().last().unwrap().model, "rev-model");
+        assert_eq!(
+            summary.usage.input_tokens, 400,
+            "review tokens in the total"
+        );
+        let events = i.h.store.load(summary.session_id).await.unwrap();
+        assert!(events.iter().any(|e| matches!(
+            e,
+            SessionEvent::Usage { model, usage: u }
+                if model == "review (rev-model)" && u.input_tokens == 400
+        )));
+    }
+
+    #[tokio::test]
+    async fn independent_findings_go_back_to_the_lead_once() {
+        let i = independent(
+            vec![
+                write_call(),
+                reply("first answer"),
+                reply("VERDICT: NEEDS_FIX\nP1 src/a.rs:4 - off by one"),
+                reply("fixed answer"),
+                reply("VERDICT: NEEDS_FIX\nP2 src/a.rs:9 - still wrong"),
+            ],
+            |_| {},
+            Some(DIFF),
+        );
+        let summary = i.h.engine.run_task("add x").await.unwrap();
+        assert_eq!(summary.answer, "fixed answer");
+        let requests = i.h.mock.requests();
+        assert_eq!(requests.len(), 5, "main, main, review, main, review");
+        assert!(
+            requests[3]
+                .messages
+                .iter()
+                .any(|m| m.role == Role::User && m.content.contains("P1 src/a.rs:4 - off by one")),
+            "one message with the findings reaches the lead"
+        );
+        let rounds = reviews(&i.h, summary.session_id).await.len();
+        assert_eq!(rounds, 2, "max_rounds = 1 feeds back once, then ends");
+    }
+
+    #[tokio::test]
+    async fn independent_max_rounds_comes_from_review_max_rounds() {
+        let i = independent(
+            vec![
+                write_call(),
+                reply("a1"),
+                reply("VERDICT: NEEDS_FIX\nP1 a.rs:1 - x"),
+                reply("a2"),
+                reply("VERDICT: NEEDS_FIX\nP1 a.rs:1 - y"),
+                reply("a3"),
+                reply("VERDICT: PASS"),
+            ],
+            |c| c.review_max_rounds = Some(2),
+            Some(DIFF),
+        );
+        let summary = i.h.engine.run_task("add x").await.unwrap();
+        assert_eq!(summary.answer, "a3");
+        assert_eq!(i.h.mock.requests().len(), 7);
+    }
+
+    #[tokio::test]
+    async fn independent_review_is_skipped_without_a_file_change() {
+        let i = independent(vec![reply("just an answer")], |_| {}, Some(DIFF));
+        let summary = i.h.engine.run_task("explain").await.unwrap();
+        assert_eq!(i.h.mock.requests().len(), 1);
+        assert!(reviews(&i.h, summary.session_id).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn independent_review_is_skipped_on_an_empty_diff() {
+        let i = independent(vec![write_call(), reply("done")], |_| {}, None);
+        let summary = i.h.engine.run_task("add x").await.unwrap();
+        assert_eq!(i.h.mock.requests().len(), 2, "no review run");
+        assert_eq!(
+            reviews(&i.h, summary.session_id).await[0].0,
+            ReviewVerdict::Skipped
+        );
+    }
+
+    #[tokio::test]
+    async fn delegated_work_arms_the_review() {
+        let delegate = TurnResponse {
+            tool_calls: vec![ToolCall {
+                id: "d1".into(),
+                name: "delegate".into(),
+                arguments: serde_json::json!({"task": "edit files"}),
+            }],
+            stop_reason: StopReason::ToolUse,
+            ..reply("")
+        };
+        let i = independent(
+            vec![delegate, reply("done"), reply("VERDICT: PASS")],
+            |_| {},
+            Some(DIFF),
+        );
+        let summary = i.h.engine.run_task("migrate").await.unwrap();
+        assert_eq!(
+            i.h.mock.requests().len(),
+            3,
+            "the partner's diff is reviewed"
+        );
+        assert_eq!(reviews(&i.h, summary.session_id).await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn independent_review_respects_the_token_budget_and_turn_cap() {
+        // Budget nearly spent: the review is recorded as skipped, no run.
+        let i = independent(
+            vec![write_call(), reply("done")],
+            |c| c.max_total_tokens = 1_000,
+            Some(DIFF),
+        );
+        let summary = i.h.engine.run_task("add x").await.unwrap();
+        assert_eq!(i.h.mock.requests().len(), 2);
+        assert_eq!(
+            reviews(&i.h, summary.session_id).await[0].0,
+            ReviewVerdict::Skipped
+        );
+
+        // No turn headroom: no review at all.
+        let i = independent(
+            vec![write_call(), reply("done")],
+            |c| c.max_turns = 2,
+            Some(DIFF),
+        );
+        let summary = i.h.engine.run_task("add x").await.unwrap();
+        assert_eq!(i.h.mock.requests().len(), 2);
+        assert!(reviews(&i.h, summary.session_id).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn reviewer_bash_runs_tests_but_refuses_writes() {
+        let i = independent(
+            vec![
+                write_call(),
+                reply("done"),
+                bash_call("echo pwned > f.txt"),
+                bash_call("cargo test"),
+                reply("VERDICT: PASS"),
+            ],
+            |_| {},
+            Some(DIFF),
+        );
+        i.h.engine.run_task("add x").await.unwrap();
+        let ran = i.bash_calls.lock().unwrap().clone();
+        assert_eq!(ran.len(), 1, "only the test command reached bash: {ran:?}");
+        assert!(ran[0].contains("cargo test"));
+        let requests = i.h.mock.requests();
+        let last = requests.last().unwrap();
+        assert!(
+            last.messages
+                .iter()
+                .any(|m| m.content.contains("refused in review")),
+            "the reviewer is told why the write was refused"
+        );
+    }
+}
+
+#[cfg(test)]
+mod delegation_policy_tests {
+    //! `[pair] policy = "auto"`: one steer when a turn's tool output shows
+    //! enough independent units; silent otherwise.
+    use super::*;
+    use crate::testing::{InMemoryStore, MockProvider, StaticSelector};
+    use crate::{
+        ApprovalMode, ApprovalPolicy, DelegationPolicy, EngineConfig, SessionStore, Tool,
+        ToolRegistry,
+    };
+    use async_trait::async_trait;
+    use std::collections::HashMap;
+
+    struct Fixed {
+        name: &'static str,
+        output: String,
+    }
+
+    #[async_trait]
+    impl Tool for Fixed {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: self.name.into(),
+                description: "test".into(),
+                parameters: serde_json::json!({"type": "object"}),
+            }
+        }
+        async fn execute(&self, _a: serde_json::Value, _c: &ToolCtx) -> Result<ToolOutcome> {
+            Ok(ToolOutcome::ok(self.output.clone()))
+        }
+    }
+
+    fn failing(n: usize) -> String {
+        (0..n)
+            .map(|i| format!("test mod{i}::case ... FAILED\n"))
+            .collect()
+    }
+
+    fn call(name: &str, args: serde_json::Value) -> TurnResponse {
+        TurnResponse {
+            text: String::new(),
+            tool_calls: vec![ToolCall {
+                id: format!("{name}-{}", uuid::Uuid::new_v4()),
+                name: name.into(),
+                arguments: args,
+            }],
+            usage: Usage::default(),
+            stop_reason: StopReason::ToolUse,
+            provider_blocks: Vec::new(),
+        }
+    }
+
+    fn done() -> TurnResponse {
+        TurnResponse {
+            text: "done".into(),
+            tool_calls: Vec::new(),
+            usage: Usage::default(),
+            stop_reason: StopReason::EndTurn,
+            provider_blocks: Vec::new(),
+        }
+    }
+
+    fn test_run() -> TurnResponse {
+        call("bash", serde_json::json!({"command": "cargo test"}))
+    }
+
+    async fn run(
+        script: Vec<TurnResponse>,
+        units: usize,
+        policy: Option<DelegationPolicy>,
+        with_delegate: bool,
+    ) -> Vec<Arc<crate::TurnRequest>> {
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(Fixed {
+            name: "bash",
+            output: failing(units),
+        }));
+        if with_delegate {
+            registry.register(Arc::new(Fixed {
+                name: "delegate",
+                output: "partner done".into(),
+            }));
+        }
+        let mock = Arc::new(MockProvider::with_script(script));
+        let mut providers: HashMap<String, Arc<dyn ModelProvider>> = HashMap::new();
+        providers.insert("mock".into(), Arc::clone(&mock) as Arc<dyn ModelProvider>);
+        let engine = Engine {
+            selector: Arc::new(StaticSelector::new("m", "mock")),
+            providers,
+            tools: Arc::new(registry),
+            store: Arc::new(InMemoryStore::default()) as Arc<dyn SessionStore>,
+            config: EngineConfig {
+                approvals: ApprovalPolicy {
+                    mode: ApprovalMode::ApproveAll,
+                    ..ApprovalPolicy::default()
+                },
+                delegation_policy: policy,
+                ..EngineConfig::default()
+            },
+        };
+        engine.run_task("fix the tests").await.unwrap();
+        mock.requests()
+    }
+
+    fn policy(min_units: usize) -> Option<DelegationPolicy> {
+        Some(DelegationPolicy {
+            min_units,
+            agent: "partner".into(),
+        })
+    }
+
+    fn hints(request: &crate::TurnRequest) -> usize {
+        request
+            .messages
+            .iter()
+            .filter(|m| m.role == Role::User && m.content.contains("Delegation hint"))
+            .count()
+    }
+
+    #[tokio::test]
+    async fn enough_failing_modules_steer_the_lead_exactly_once() {
+        let requests = run(
+            vec![test_run(), test_run(), test_run(), done()],
+            7,
+            policy(6),
+            true,
+        )
+        .await;
+        assert_eq!(requests.len(), 4);
+        assert_eq!(hints(&requests[0]), 0, "nothing to measure before turn one");
+        assert_eq!(hints(&requests[1]), 1, "the steer follows the first turn");
+        assert_eq!(hints(&requests[3]), 1, "and is not repeated");
+        let text = requests[1]
+            .messages
+            .iter()
+            .find(|m| m.content.contains("Delegation hint"))
+            .unwrap();
+        assert!(text.content.contains("7 failing test files or modules"));
+        assert!(text.content.contains("review the partner's diffs"));
+    }
+
+    #[tokio::test]
+    async fn too_few_units_send_no_steer() {
+        let requests = run(vec![test_run(), done()], 5, policy(6), true).await;
+        assert_eq!(hints(&requests[1]), 0);
+    }
+
+    #[tokio::test]
+    async fn policy_off_and_non_pair_runs_send_no_steer() {
+        let off = run(vec![test_run(), done()], 9, None, true).await;
+        assert_eq!(hints(&off[1]), 0, "policy off");
+        let no_pair = run(vec![test_run(), done()], 9, policy(6), false).await;
+        assert_eq!(hints(&no_pair[1]), 0, "no delegate tool means no pair mode");
+    }
+
+    #[tokio::test]
+    async fn a_lead_that_already_delegated_is_left_alone() {
+        let requests = run(
+            vec![
+                call("delegate", serde_json::json!({"task": "x"})),
+                test_run(),
+                done(),
+            ],
+            9,
+            policy(6),
+            true,
+        )
+        .await;
+        assert_eq!(hints(requests.last().unwrap()), 0);
     }
 }
 
